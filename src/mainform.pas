@@ -67,7 +67,7 @@ type
     Tray: TPzTray;
     BtnPin, BtnClearSel: TSpeedButton;
     BtnTStar, BtnTRotL, BtnTRotR, BtnTTag, BtnTExport: TBitBtn;
-    BtnShowProps, BtnShowTags, BtnEditInfo: TSpeedButton;
+    BtnShowProps, BtnShowTags: TSpeedButton;
     { properties and tags (right panel) }
     PnlRight: TPanel;
     RightPages: TPageControl;
@@ -119,7 +119,6 @@ type
     EdCaption: TEdit;
     BtnStraighten: TSpeedButton;
     PnlCropOpts, PnlStraighten: TPanel;
-    BtnEditTags: TSpeedButton;
     LblTagsIn: TLabel;
     QuickBtns: array[0..9] of TSpeedButton;
     FQuickTags: TStringList;
@@ -855,9 +854,8 @@ begin
   PnlEditTop.Color := TColor($303030);
   BtnBack := AddButton(PnlEditTop, 'Library', 8, 6, 100, @BackClick, 'library');
   BtnBack.Hint := 'Back to the library (Esc)';
-  { star, rotate, tag, export and undo are on the bottom bar, for the tray }
-  BtnZoom := AddButton(PnlEditTop, '1:1', 114, 6, 64, @ZoomClick, 'zoom100');
-  BtnZoom.Hint := 'Actual pixels (1)';
+  { star, rotate, tag, export, 1:1 and undo are on the bottom bar, the
+    properties and tags toggles at its right end }
   LblName := TLabel.Create(Self);
   LblName.Parent := PnlEditTop;
   LblName.SetBounds(482, 12, 900, 20);
@@ -1380,10 +1378,24 @@ procedure TMainForm.RebuildPeople;
 var
   i: Integer;
   It: TPzPeopleItem;
-  N: TTreeNode;
+  N, Sel: TTreeNode;
+  SelKind: TPzPeopleKind;
+  SelId: Int64;
+  HadSel: Boolean;
 begin
   if FaceIdx = nil then
     Exit;
+  { the person or group being shown stays selected across the rebuild }
+  HadSel := (Tree.Selected <> nil) and (Tree.Selected.Data <> nil) and
+    (TObject(Tree.Selected.Data) is TPzPeopleItem);
+  SelKind := Low(TPzPeopleKind);
+  SelId := 0;
+  if HadSel then
+  begin
+    SelKind := TPzPeopleItem(Tree.Selected.Data).Kind;
+    SelId := TPzPeopleItem(Tree.Selected.Data).Id;
+  end;
+  Sel := nil;
   FTreeSync := True;
   Tree.BeginUpdate;
   try
@@ -1410,11 +1422,18 @@ begin
         [It.Name, It.Photos]), It);
       N.ImageIndex := 2;
       N.SelectedIndex := 2;
+      if HadSel and (It.Kind = SelKind) and (It.Id = SelId) then
+        Sel := N;
     end;
     if FaceIdx.Total > 0 then
       FPeopleNode.Text := Format('People  (%d%% scanned)',
         [FaceIdx.Done * 100 div Max(1, FaceIdx.Total)]);
     FPeopleNode.Expand(False);
+    if HadSel then
+      if Sel <> nil then
+        Tree.Selected := Sel
+      else
+        Tree.Selected := FPeopleNode; // the group was merged or renamed away
   finally
     Tree.EndUpdate;
     FTreeSync := False;
@@ -1555,6 +1574,9 @@ var
   F: TPzFolder;
   N: TTreeNode;
 begin
+  { a person's photos: the tree stays on the person }
+  if Grid.PersonOnly then
+    Exit;
   F := Grid.TopFolder;
   if F = nil then
     Exit;
@@ -1748,6 +1770,7 @@ begin
   PnlEdit.Visible := AOn;
   PnlLibrary.Visible := not AOn;
   PnlTop.Visible := not AOn;
+  BtnZoom.Visible := AOn;
   BtnUndo.Visible := AOn;
   BtnRedo.Visible := AOn;
   BtnUndoAll.Visible := AOn;
@@ -3607,8 +3630,10 @@ begin
     80, @TTagClick);
   BtnTExport := TB('Export…', 'export', 'Save edited copies of the photos in the tray',
     104, @ExportClick);
-  { the editor's undo, for the photo being edited }
+  { the editor's own: actual pixels and undo, for the photo being edited }
   Inc(X, 12);
+  BtnZoom := TB('1:1', 'zoom100', 'Actual pixels / fit (1)', 64, @ZoomClick);
+  BtnZoom.Visible := False;
   BtnUndo := TB('Undo', 'undo', 'Undo the last edit (Ctrl+Z)', 84, @UndoClick);
   BtnRedo := TB('Redo', 'redo', 'Redo (Ctrl+Y)', 84, @RedoClick);
   BtnUndoAll := TB('Undo All', 'undoall', 'Undo all edits of this photo',
@@ -3618,13 +3643,7 @@ begin
   BtnUndoAll.Visible := False;
 
   { the edit view gets its own properties toggle }
-  BtnEditInfo := Toggle(PnlEditTop, 'info', 'Properties', 0, 3);
-  BtnEditInfo.SetBounds(186, 4, 38, 32);
-  BtnEditInfo.OnClick := @ShowPanelClick;
-  BtnEditTags := Toggle(PnlEditTop, 'tag', 'Tags (Ctrl+T)', 0, 3);
-  BtnEditTags.SetBounds(228, 4, 38, 32);
-  BtnEditTags.OnClick := @ShowPanelClick;
-  LblName.Left := 278;
+  LblName.Left := 116;
 end;
 
 procedure TMainForm.BuildRightPanel;
@@ -4345,7 +4364,7 @@ var
 begin
   B := TSpeedButton(Sender);
   PnlRight.Visible := B.Down;
-  if (B = BtnShowTags) or (B = BtnEditTags) then
+  if B = BtnShowTags then
     RightPages.ActivePage := TabTags
   else
     RightPages.ActivePage := TabProps;
@@ -4362,9 +4381,7 @@ begin
   V := PnlRight.Visible;
   T := RightPages.ActivePage = TabTags;
   BtnShowProps.Down := V and not T;
-  BtnEditInfo.Down := V and not T;
   BtnShowTags.Down := V and T;
-  BtnEditTags.Down := V and T;
 end;
 
 procedure TMainForm.RightPagesChange(Sender: TObject);

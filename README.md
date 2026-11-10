@@ -26,8 +26,8 @@ pixel kernels).
   * Basic Fixes as icon tiles (Crop, Straighten with a levelling grid, I'm
     Feeling Lucky, Auto Contrast, Auto Color), with Fill Light below.
   * Tuning and Effects tabs as in Picasa, and an AI tab for the neural-network
-    tools (below). Undo, Redo and Undo All are on the bottom bar next to Star,
-    Rotate, Tag and Export, which act on the photo being edited.
+    tools (below). 1:1, Undo, Redo and Undo All are on the bottom bar next to
+    Star, Rotate, Tag and Export, which act on the photo being edited.
   * A main menu (File, Edit, View, Photo, Fix, AI, Help) reaches most of what
     the buttons do; Help lists the keyboard shortcuts.
   * A live Histogram & Camera Information box.
