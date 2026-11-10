@@ -25,6 +25,11 @@ pixel kernels).
 * **Picasa's edit view**:
   * Basic Fixes as icon tiles (Crop, Straighten with a levelling grid, I'm
     Feeling Lucky, Auto Contrast, Auto Color), with Fill Light below.
+  * Tuning and Effects tabs as in Picasa, and an AI tab for the neural-network
+    tools (below). Undo, Redo and Undo All are on the bottom bar next to Star,
+    Rotate, Tag and Export, which act on the photo being edited.
+  * A main menu (File, Edit, View, Photo, Fix, AI, Help) reaches most of what
+    the buttons do; Help lists the keyboard shortcuts.
   * A live Histogram & Camera Information box.
   * A "Make a caption!" line under the photo, stored as Picasa's `caption=`.
   * A Tags panel: type a tag and press +, see the photo's tags, and use ten
@@ -56,17 +61,17 @@ pixel kernels).
 
 * **AI tools** (local, offline, on the GPU with MNN's OpenCL backend; build
   with `make AI=1`):
-  * **AI Denoise** (Basic Fixes): NAFNet, or SCUNet with "High quality",
+  * **AI Denoise** (AI tab): NAFNet, or SCUNet with "High quality",
     with a strength slider. Results are cached on disk.
-  * **AI Deblur** (Basic Fixes): camera shake and motion blur (NAFNet trained
+  * **AI Deblur** (AI tab): camera shake and motion blur (NAFNet trained
     on GoPro), with a strength slider. It runs on the full-resolution image,
     about 17 s for 16 MP on a TITAN V, after AI Denoise when both are on. It
     works best on mild to moderate shake.
-  * **AI Lens Blur** (Basic Fixes): blur by depth, like a wide aperture.
+  * **AI Lens Blur** (AI tab): blur by depth, like a wide aperture.
     Click where the photo should stay sharp; the slider sets how strong the
     blur is. Depth comes from Depth Anything V2 Small (about 50 ms); the blur
     itself is C, 0.2 s for 16 MP, so changing the focus or the amount is quick.
-  * **Remove**: click a person or a thing (MobileSAM selects it, shown in
+  * **Remove** (AI tab): click a person or a thing (MobileSAM selects it, shown in
     red), then Remove fills it in (LaMa).
   * **Upscale on export**: 2× or 4× with Real-ESRGAN, after the crop, so a
     tight crop can come back at full size.

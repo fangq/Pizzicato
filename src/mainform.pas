@@ -102,8 +102,10 @@ type
     { edit mode }
     PnlEdit: TPanel;
     PnlEditTop: TPanel;
-    BtnBack, BtnStar, BtnRotL, BtnRotR, BtnZoom, BtnExport, BtnUndo,
-    BtnRedo, BtnUndoAll: TBitBtn;
+    BtnBack, BtnZoom, BtnUndo, BtnRedo, BtnUndoAll: TBitBtn;
+    TabBasic, TabTuning, TabEffects, TabAI: TTabSheet;
+    MainMenu1: TMainMenu;
+    MmStarred, MmHidden, MmRaw, MmSmart, MmModels: TMenuItem;
     LblName: TLabel;
     PnlTools: TPanel;
     Pages: TPageControl;
@@ -161,6 +163,7 @@ type
     procedure DeblurTileClick(Sender: TObject);
     procedure DeblurOffClick(Sender: TObject);
     procedure SetDeblur(AOn: Boolean; Amount: Double);
+    procedure UpdateStarButton;
     procedure LensTileClick(Sender: TObject);
     procedure LensPickClick(Sender: TObject);
     procedure LensOffClick(Sender: TObject);
@@ -222,6 +225,14 @@ type
     function AddMI(AMenu: TPopupMenu; const ACaption, AIcon, AKeys: string;
       H: TNotifyEvent): TMenuItem;
     procedure BuildMenus;
+    procedure BuildMainMenu;
+    procedure MainMenuOpen(Sender: TObject);
+    procedure MenuToggleClick(Sender: TObject);
+    procedure MenuToolClick(Sender: TObject);
+    procedure MTagsPanelClick(Sender: TObject);
+    procedure QuitClick(Sender: TObject);
+    procedure HelpKeysClick(Sender: TObject);
+    procedure HelpAboutClick(Sender: TObject);
     procedure TargetPhotos(L: TList);
     procedure StarList(L: TList);
     procedure RotateList(L: TList; Delta: Integer);
@@ -725,6 +736,7 @@ begin
   BuildRightPanel;
   MakeCursors;
   BuildMenus;
+  BuildMainMenu;
   Grid.OnContextPopup := @GridContextPopup;
   Viewer.OnContextPopup := @ViewerContextPopup;
   Tree.OnContextPopup := @TreeContextPopup;
@@ -843,16 +855,9 @@ begin
   PnlEditTop.Color := TColor($303030);
   BtnBack := AddButton(PnlEditTop, 'Library', 8, 6, 100, @BackClick, 'library');
   BtnBack.Hint := 'Back to the library (Esc)';
-  BtnStar := AddButton(PnlEditTop, 'Star', 114, 6, 96, @StarClick, 'star');
-  BtnStar.Hint := 'Star this photo (Ctrl+8)';
-  BtnRotL := AddButton(PnlEditTop, '', 216, 6, 34, @RotLClick, 'rotleft');
-  BtnRotL.Hint := 'Rotate counter-clockwise (Ctrl+[)';
-  BtnRotR := AddButton(PnlEditTop, '', 254, 6, 34, @RotRClick, 'rotright');
-  BtnRotR.Hint := 'Rotate clockwise (Ctrl+])';
-  BtnZoom := AddButton(PnlEditTop, '1:1', 296, 6, 64, @ZoomClick, 'zoom100');
+  { star, rotate, tag, export and undo are on the bottom bar, for the tray }
+  BtnZoom := AddButton(PnlEditTop, '1:1', 114, 6, 64, @ZoomClick, 'zoom100');
   BtnZoom.Hint := 'Actual pixels (1)';
-  BtnExport := AddButton(PnlEditTop, 'Export…', 366, 6, 100, @ExportClick, 'export');
-  BtnExport.Hint := 'Save an edited copy as JPEG';
   LblName := TLabel.Create(Self);
   LblName.Parent := PnlEditTop;
   LblName.SetBounds(482, 12, 900, 20);
@@ -861,7 +866,7 @@ begin
   PnlTools := TPanel.Create(Self);
   PnlTools.Parent := PnlEdit;
   PnlTools.Align := alLeft;
-  PnlTools.Width := 262;
+  PnlTools.Width := 300; // the four tabs (Basic, Tuning, Effects, AI) side by side
   PnlTools.BevelOuter := bvNone;
   { Picasa's "Histogram & Camera Information" box under the tools }
   Hist := TPzHistogram.Create(Self);
@@ -869,18 +874,6 @@ begin
   Hist.Align := alBottom;
   Hist.Height := 166;
 
-  P := TPanel.Create(Self);
-  P.Parent := PnlTools;
-  P.Align := alTop;
-  P.Height := 38;
-  P.BevelOuter := bvNone;
-  P.ParentColor := True;
-  BtnUndo := AddButton(P, 'Undo', 6, 4, 80, @UndoClick, 'undo');
-  BtnUndo.Hint := 'Undo the last edit (Ctrl+Z)';
-  BtnRedo := AddButton(P, 'Redo', 90, 4, 80, @RedoClick, 'redo');
-  BtnRedo.Hint := 'Redo (Ctrl+Y)';
-  BtnUndoAll := AddButton(P, 'All', 174, 4, 82, @UndoAllClick, 'undoall');
-  BtnUndoAll.Hint := 'Undo all edits of this photo';
   PnlEdit.ShowHint := True;
   TabIcons := TImageList.Create(Self);
   TabIcons.Width := PzIconSize;
@@ -912,17 +905,7 @@ begin
     'I''m Feeling Lucky: automatic contrast and colour', 168, 4);
   EffTile(P, 'Auto Contrast', 'autolight', 'Stretch the brightness range', 4, 80);
   EffTile(P, 'Auto Color', 'autocolor', 'Remove a colour cast', 86, 80);
-  AddTile(P, 'AI Denoise', 'denoise', 'Remove noise with a neural network (GPU)',
-    168, 80, @DenoiseTileClick);
-  P.Height := 232;
-  AddTile(P, 'Remove', 'remove', 'Remove a person or a thing: click it, then Remove',
-    4, 156, @RemoveTileClick);
-  AddTile(P, 'AI Deblur', 'deblur',
-    'Sharpen camera shake and motion blur with a neural network (GPU)',
-    86, 156, @DeblurTileClick);
-  AddTile(P, 'AI Lens Blur', 'lensblur',
-    'Blur by depth, like a wide aperture: click where the photo should stay sharp',
-    168, 156, @LensTileClick);
+  TabBasic := TS;
 
   PnlCropOpts := TPanel.Create(Self);
   PnlCropOpts.Parent := TS;
@@ -946,6 +929,80 @@ begin
   BtnCropCancel := AddButton(PnlCropOpts, 'Cancel', 128, 40, 116,
     @CropCancelClick, 'cancel');
   BtnCrop := BtnCropApply; // kept for older code paths
+
+  PnlStraighten := TPanel.Create(Self);
+  PnlStraighten.Parent := TS;
+  PnlStraighten.Align := alTop;
+  PnlStraighten.Top := 1100;
+  PnlStraighten.Height := 62;
+  PnlStraighten.BevelOuter := bvNone;
+  PnlStraighten.ParentColor := True;
+  PnlStraighten.Visible := False;
+  Y := 4;
+  AddSlider(PnlStraighten, 'Straighten (drag, the grid helps)', -100, 100, skTilt, Y);
+
+  P := TPanel.Create(Self);
+  P.Parent := TS;
+  P.Align := alTop;
+  P.Top := 1200;
+  P.Height := 64;
+  P.BevelOuter := bvNone;
+  P.ParentColor := True;
+  Y := 4;
+  AddSlider(P, 'Fill Light', 0, 100, skFill, Y);
+
+  { Tuning }
+  TS := Pages.AddTabSheet;
+  TS.Caption := 'Tuning';
+  TabIcon('tab_tuning');
+  TabTuning := TS;
+  Y := 8;
+  AddSlider(TS, 'Fill Light', 0, 100, skTFill, Y);
+  AddSlider(TS, 'Highlights', 0, 100, skTHigh, Y);
+  AddSlider(TS, 'Shadows', 0, 100, skTShadow, Y);
+  AddSlider(TS, 'Color Temperature', -100, 100, skTTemp, Y);
+  BtnPick := AddButton(TS, 'Neutral Color Picker', 8, Y, 236, @PickClick, 'picker');
+  BtnPick.Hint := 'Click something that should be grey or white';
+  Inc(Y, 40);
+  AddSlider(TS, 'Brightness', -100, 100, skBright, Y);
+  AddSlider(TS, 'Contrast', -100, 100, skContrast, Y);
+
+  { Effects }
+  TS := Pages.AddTabSheet;
+  TS.Caption := 'Effects';
+  TabIcon('tab_effects');
+  TabEffects := TS;
+  EffTile(TS, 'B && W', 'bw', 'Convert to black and white', 4, 4);
+  EffTile(TS, 'Sepia', 'sepia', 'Old-photo brown tone', 86, 4);
+  EffTile(TS, 'Warmify', 'warm', 'Warmer colours', 168, 4);
+  Y := 84;
+  AddSlider(TS, 'Sharpen', 0, 100, skSharpen, Y);
+  AddSlider(TS, 'Saturation', 0, 100, skSat, Y);
+  AddSlider(TS, 'Boost', 0, 100, skBoost, Y);
+  AddSlider(TS, 'Soft Focus', 0, 100, skSoft, Y);
+  AddSlider(TS, 'Vignette', 0, 100, skVignette, Y);
+
+  { AI: the neural-network tools (GPU), each with its options under the tiles }
+  TS := Pages.AddTabSheet;
+  TS.Caption := 'AI';
+  TabIcon('tab_ai');
+  TabAI := TS;
+  P := TPanel.Create(Self);
+  P.Parent := TS;
+  P.Align := alTop;
+  P.Height := 156;
+  P.BevelOuter := bvNone;
+  P.ParentColor := True;
+  AddTile(P, 'Denoise', 'denoise', 'Remove noise with a neural network (GPU)',
+    4, 4, @DenoiseTileClick);
+  AddTile(P, 'Deblur', 'deblur',
+    'Sharpen camera shake and motion blur with a neural network (GPU)',
+    86, 4, @DeblurTileClick);
+  AddTile(P, 'Lens Blur', 'lensblur',
+    'Blur by depth, like a wide aperture: click where the photo should stay sharp',
+    168, 4, @LensTileClick);
+  AddTile(P, 'Remove', 'remove', 'Remove a person or a thing: click it, then Remove',
+    4, 80, @RemoveTileClick);
 
   PnlRemove := TPanel.Create(Self);
   PnlRemove.Parent := TS;
@@ -1019,55 +1076,6 @@ begin
   with AddButton(PnlLens, 'Remove', 150, Y - 2, 94, @LensOffClick, 'cancel') do
     Hint := 'Take the AI lens blur off';
 
-  PnlStraighten := TPanel.Create(Self);
-  PnlStraighten.Parent := TS;
-  PnlStraighten.Align := alTop;
-  PnlStraighten.Top := 1100;
-  PnlStraighten.Height := 62;
-  PnlStraighten.BevelOuter := bvNone;
-  PnlStraighten.ParentColor := True;
-  PnlStraighten.Visible := False;
-  Y := 4;
-  AddSlider(PnlStraighten, 'Straighten (drag, the grid helps)', -100, 100, skTilt, Y);
-
-  P := TPanel.Create(Self);
-  P.Parent := TS;
-  P.Align := alTop;
-  P.Top := 1200;
-  P.Height := 64;
-  P.BevelOuter := bvNone;
-  P.ParentColor := True;
-  Y := 4;
-  AddSlider(P, 'Fill Light', 0, 100, skFill, Y);
-
-  { Tuning }
-  TS := Pages.AddTabSheet;
-  TS.Caption := 'Tuning';
-  TabIcon('tab_tuning');
-  Y := 8;
-  AddSlider(TS, 'Fill Light', 0, 100, skTFill, Y);
-  AddSlider(TS, 'Highlights', 0, 100, skTHigh, Y);
-  AddSlider(TS, 'Shadows', 0, 100, skTShadow, Y);
-  AddSlider(TS, 'Color Temperature', -100, 100, skTTemp, Y);
-  BtnPick := AddButton(TS, 'Neutral Color Picker', 8, Y, 236, @PickClick, 'picker');
-  BtnPick.Hint := 'Click something that should be grey or white';
-  Inc(Y, 40);
-  AddSlider(TS, 'Brightness', -100, 100, skBright, Y);
-  AddSlider(TS, 'Contrast', -100, 100, skContrast, Y);
-
-  { Effects }
-  TS := Pages.AddTabSheet;
-  TS.Caption := 'Effects';
-  TabIcon('tab_effects');
-  EffTile(TS, 'B && W', 'bw', 'Convert to black and white', 4, 4);
-  EffTile(TS, 'Sepia', 'sepia', 'Old-photo brown tone', 86, 4);
-  EffTile(TS, 'Warmify', 'warm', 'Warmer colours', 168, 4);
-  Y := 84;
-  AddSlider(TS, 'Sharpen', 0, 100, skSharpen, Y);
-  AddSlider(TS, 'Saturation', 0, 100, skSat, Y);
-  AddSlider(TS, 'Boost', 0, 100, skBoost, Y);
-  AddSlider(TS, 'Soft Focus', 0, 100, skSoft, Y);
-  AddSlider(TS, 'Vignette', 0, 100, skVignette, Y);
 
 
   Strip := TPzStrip.Create(Self);
@@ -1740,6 +1748,10 @@ begin
   PnlEdit.Visible := AOn;
   PnlLibrary.Visible := not AOn;
   PnlTop.Visible := not AOn;
+  BtnUndo.Visible := AOn;
+  BtnRedo.Visible := AOn;
+  BtnUndoAll.Visible := AOn;
+  UpdateStarButton;
   { the properties/tags panel follows into the editor }
   if AOn then
     PnlRight.Parent := PnlEdit
@@ -1940,9 +1952,7 @@ begin
 
   P.Folder.EnsureIni;
   LblName.Caption := Format('%s    %s', [P.Name, P.Folder.Path]);
-  if P.Star then BtnStar.Caption := 'Starred'
-  else
-    BtnStar.Caption := 'Star';
+  UpdateStarButton;
   Strip.SetCurrent(P);
   LoadSlidersFromChain;
   EdCaption.Text := P.Caption;
@@ -2927,7 +2937,7 @@ end;
 
 procedure TMainForm.EffectClick(Sender: TObject);
 begin
-  AppendFilter(FEffNames[TControl(Sender).Tag], []);
+  AppendFilter(FEffNames[TComponent(Sender).Tag], []);
 end;
 
 procedure TMainForm.CropClick(Sender: TObject);
@@ -3141,9 +3151,7 @@ begin
   P.Star := not P.Star;
   EditsChanged(P);
   if P = Cur then
-    if P.Star then BtnStar.Caption := 'Starred'
-    else
-      BtnStar.Caption := 'Star';
+    UpdateStarButton;
   Strip.Invalidate;
 end;
 
@@ -3159,6 +3167,15 @@ end;
 procedure TMainForm.BackClick(Sender: TObject);
 begin
   SetEditMode(False);
+end;
+
+{ in the editor the bottom bar's Star says whether the photo is starred }
+procedure TMainForm.UpdateStarButton;
+begin
+  if FEditMode and (Cur <> nil) and Cur.Star then
+    BtnTStar.Caption := 'Starred'
+  else
+    BtnTStar.Caption := 'Star';
 end;
 
 procedure TMainForm.StarClick(Sender: TObject);
@@ -3590,15 +3607,24 @@ begin
     80, @TTagClick);
   BtnTExport := TB('Export…', 'export', 'Save edited copies of the photos in the tray',
     104, @ExportClick);
+  { the editor's undo, for the photo being edited }
+  Inc(X, 12);
+  BtnUndo := TB('Undo', 'undo', 'Undo the last edit (Ctrl+Z)', 84, @UndoClick);
+  BtnRedo := TB('Redo', 'redo', 'Redo (Ctrl+Y)', 84, @RedoClick);
+  BtnUndoAll := TB('Undo All', 'undoall', 'Undo all edits of this photo',
+    110, @UndoAllClick);
+  BtnUndo.Visible := False;
+  BtnRedo.Visible := False;
+  BtnUndoAll.Visible := False;
 
   { the edit view gets its own properties toggle }
   BtnEditInfo := Toggle(PnlEditTop, 'info', 'Properties', 0, 3);
-  BtnEditInfo.SetBounds(472, 4, 38, 32);
+  BtnEditInfo.SetBounds(186, 4, 38, 32);
   BtnEditInfo.OnClick := @ShowPanelClick;
   BtnEditTags := Toggle(PnlEditTop, 'tag', 'Tags (Ctrl+T)', 0, 3);
-  BtnEditTags.SetBounds(514, 4, 38, 32);
+  BtnEditTags.SetBounds(228, 4, 38, 32);
   BtnEditTags.OnClick := @ShowPanelClick;
-  LblName.Left := 562;
+  LblName.Left := 278;
 end;
 
 procedure TMainForm.BuildRightPanel;
@@ -4699,6 +4725,292 @@ begin
       end;
   end;
   AMenu.Items.Add(Result);
+end;
+
+{ ---------------- the main menu ----------------
+  Most of what the buttons do, in one place. The items carry no shortcuts:
+  attached to the window they would fire everywhere (Del or Space in the
+  search box); the keys stay with FormKeyDown and Help lists them. }
+
+const
+  { MenuToolClick tags: 100 + an effect's index in FEffNames }
+  MT_CROP = 1;
+  MT_STRAIGHTEN = 2;
+  MT_PICKER = 3;
+  MT_DENOISE = 20;
+  MT_DEBLUR = 21;
+  MT_LENS = 22;
+  MT_REMOVE = 23;
+  MT_EFFECT = 100;
+
+procedure TMainForm.BuildMainMenu;
+var
+  M: TMenuItem;
+
+  function Top(const ACaption: string): TMenuItem;
+  begin
+    Result := TMenuItem.Create(MainMenu1);
+    Result.Caption := ACaption;
+    Result.OnClick := @MainMenuOpen;
+    MainMenu1.Items.Add(Result);
+  end;
+
+  function Item(AParent: TMenuItem; const ACaption, AIcon: string;
+    H: TNotifyEvent; ATag: Integer = 0): TMenuItem;
+  var
+    Bmp: TBitmap;
+  begin
+    Result := TMenuItem.Create(AParent);
+    Result.Caption := ACaption;
+    Result.OnClick := H;
+    Result.Tag := ATag;
+    if AIcon <> '' then
+    begin
+      Bmp := PzIconBitmap(AIcon, 16);
+      if Bmp <> nil then
+        try
+          Result.Bitmap.Assign(Bmp);
+        finally
+          Bmp.Free;
+        end;
+    end;
+    AParent.Add(Result);
+  end;
+
+  procedure Sep(AParent: TMenuItem);
+  begin
+    Item(AParent, '-', '', nil);
+  end;
+
+  function Check(AParent: TMenuItem; const ACaption: string; ATag: Integer): TMenuItem;
+  begin
+    Result := Item(AParent, ACaption, '', @MenuToggleClick, ATag);
+    Result.ShowAlwaysCheckable := True;
+  end;
+
+  function Effect(AParent: TMenuItem; const ACaption, AName: string): TMenuItem;
+  begin
+    Result := Item(AParent, ACaption, AName, @MenuToolClick, MT_EFFECT +
+      FEffNames.IndexOf(AName));
+  end;
+
+begin
+  MainMenu1 := TMainMenu.Create(Self);
+  Menu := MainMenu1;
+
+  M := Top('&File');
+  Item(M, 'Add Folder to Library…', 'addfolder', @AddFolderClick);
+  Item(M, 'Export…', 'export', @ExportClick);
+  Sep(M);
+  MmModels := Item(M, 'AI Models…', 'gear', @ModelsClick);
+  MmModels.Visible := PzAIAvailable;
+  Sep(M);
+  Item(M, 'Quit', '', @QuitClick);
+
+  M := Top('&Edit');
+  Item(M, 'Undo', 'undo', @UndoClick);
+  Item(M, 'Redo', 'redo', @RedoClick);
+  Item(M, 'Undo All Edits', 'undoall', @MUndoAllClick);
+  Sep(M);
+  Item(M, 'Copy Edits', '', @MCopyEditsClick);
+  Item(M, 'Paste Edits', '', @MPasteEditsClick);
+  Sep(M);
+  Item(M, 'Select All in Folder', 'library', @MSelectAllClick);
+  Item(M, 'Hold in Tray', 'pin', @PinClick);
+  Item(M, 'Clear Tray and Selection', 'clearsel', @ClearSelClick);
+
+  M := Top('&View');
+  Item(M, 'Library', 'library', @BackClick);
+  Item(M, 'Open in Editor', 'zoom100', @MOpenClick);
+  Item(M, 'Actual Pixels (1:1)', 'zoom100', @MZoomClick);
+  Sep(M);
+  Item(M, 'Properties', 'info', @MPropsClick);
+  Item(M, 'Tags', 'tag', @MTagsPanelClick);
+  Sep(M);
+  MmStarred := Check(M, 'Starred Photos Only', 1);
+  MmHidden := Check(M, 'Show Hidden Photos', 2);
+  MmRaw := Check(M, 'RAW: Use Camera Preview', 3);
+  MmSmart := Check(M, 'Smart Search', 4);
+
+  M := Top('&Photo');
+  Item(M, 'Star / Unstar', 'star', @TStarClick);
+  Item(M, 'Rotate Clockwise', 'rotright', @TRotRClick);
+  Item(M, 'Rotate Counter-clockwise', 'rotleft', @TRotLClick);
+  Item(M, 'Add Tag…', 'tag', @TTagClick);
+  Item(M, 'Hide / Unhide', 'hide', @MHideClick);
+  Sep(M);
+  Item(M, 'Open with Default Application', '', @MDefaultAppClick);
+  Item(M, 'Show in File Manager', 'folder', @MShowFileClick);
+  Item(M, 'Copy File Path', '', @MCopyPathClick);
+  Item(M, 'Delete from Disk…', 'trash', @MDeleteClick);
+
+  M := Top('F&ix');
+  Item(M, 'Crop', 'crop', @MenuToolClick, MT_CROP);
+  Item(M, 'Straighten', 'straighten', @MenuToolClick, MT_STRAIGHTEN);
+  Effect(M, 'I''m Feeling Lucky', 'enhance');
+  Effect(M, 'Auto Contrast', 'autolight');
+  Effect(M, 'Auto Color', 'autocolor');
+  Sep(M);
+  Item(M, 'Neutral Color Picker', 'picker', @MenuToolClick, MT_PICKER);
+  Sep(M);
+  Effect(M, 'Black and White', 'bw');
+  Effect(M, 'Sepia', 'sepia');
+  Effect(M, 'Warmify', 'warm');
+
+  M := Top('&AI');
+  Item(M, 'Denoise', 'denoise', @MenuToolClick, MT_DENOISE);
+  Item(M, 'Deblur', 'deblur', @MenuToolClick, MT_DEBLUR);
+  Item(M, 'Lens Blur', 'lensblur', @MenuToolClick, MT_LENS);
+  Item(M, 'Remove a Person or Thing', 'remove', @MenuToolClick, MT_REMOVE);
+  Sep(M);
+  Item(M, 'Find Faces', 'people', @MFacesClick);
+  Item(M, 'Describe Scene', 'search', @MDescribeClick);
+  Item(M, 'Stop Finding Faces / Describing', 'cancel', @MAIStopClick);
+  Sep(M);
+  Item(M, 'AI Models…', 'gear', @ModelsClick);
+
+  M := Top('&Help');
+  Item(M, 'Keyboard Shortcuts', '', @HelpKeysClick);
+  Item(M, 'About Pizzicato', '', @HelpAboutClick);
+end;
+
+{ a menu opens: its checks show the current state, and what needs a photo
+  (or the editor) is greyed out without one }
+procedure TMainForm.MainMenuOpen(Sender: TObject);
+var
+  M: TMenuItem;
+  i: Integer;
+  HasPhoto, Edit: Boolean;
+begin
+  M := TMenuItem(Sender);
+  HasPhoto := (FEditMode and (Cur <> nil)) or (not FEditMode and (Grid.Selected <> nil));
+  Edit := FEditMode and (Cur <> nil);
+  MmStarred.Checked := ChkStar.Down;
+  MmHidden.Checked := ChkHidden.Down;
+  MmRaw.Checked := ChkRawPreview.Checked;
+  MmSmart.Checked := ChkSmart.Down;
+  for i := 0 to M.Count - 1 do
+    with M.Items[i] do
+      if (Caption = 'Undo') or (Caption = 'Redo') then
+        Enabled := Edit
+      else if (Caption = 'Library') or (Caption = 'Actual Pixels (1:1)') then
+        Enabled := FEditMode
+      else if Caption = 'Open in Editor' then
+        Enabled := not FEditMode and (Grid.Selected <> nil)
+      else if (M.Caption = '&Photo') or (M.Caption = 'F&ix') or
+        ((M.Caption = '&AI') and (Tag >= MT_DENOISE)) or
+        (Caption = 'Undo All Edits') or (Caption = 'Copy Edits') or
+        (Caption = 'Paste Edits') or (Caption = 'Find Faces') or
+        (Caption = 'Describe Scene') or (Caption = 'Export…') then
+        Enabled := HasPhoto;
+end;
+
+procedure TMainForm.MenuToggleClick(Sender: TObject);
+begin
+  case TComponent(Sender).Tag of
+    1: begin
+      ChkStar.Down := not ChkStar.Down;
+      StarChange(ChkStar);
+    end;
+    2: begin
+      ChkHidden.Down := not ChkHidden.Down;
+      HiddenChange(ChkHidden);
+    end;
+    3: ChkRawPreview.Checked := not ChkRawPreview.Checked; // OnChange does the rest
+    4: begin
+      ChkSmart.Down := not ChkSmart.Down;
+      SmartClick(ChkSmart);
+    end;
+  end;
+end;
+
+{ an editing tool from the menu: opens the selected photo in the editor if
+  need be, shows the tool's tab and starts it as its tile would }
+procedure TMainForm.MenuToolClick(Sender: TObject);
+var
+  T: Integer;
+begin
+  T := TComponent(Sender).Tag;
+  if not FEditMode then
+    MOpenClick(nil);
+  if not FEditMode or (Cur = nil) then
+    Exit;
+  if T >= MT_EFFECT then
+  begin
+    if AnsiIndexStr(FEffNames[T - MT_EFFECT], ['bw', 'sepia', 'warm']) >= 0 then
+      Pages.ActivePage := TabEffects
+    else
+      Pages.ActivePage := TabBasic;
+    AppendFilter(FEffNames[T - MT_EFFECT], []);
+    Exit;
+  end;
+  case T of
+    MT_CROP: begin
+      Pages.ActivePage := TabBasic;
+      CropClick(nil);
+    end;
+    MT_STRAIGHTEN: begin
+      Pages.ActivePage := TabBasic;
+      BtnStraighten.Down := not BtnStraighten.Down;
+      StraightenClick(nil);
+    end;
+    MT_PICKER: begin
+      Pages.ActivePage := TabTuning;
+      PickClick(nil);
+    end;
+    MT_DENOISE, MT_DEBLUR, MT_LENS, MT_REMOVE: begin
+      Pages.ActivePage := TabAI;
+      case T of
+        MT_DENOISE: DenoiseTileClick(nil);
+        MT_DEBLUR: DeblurTileClick(nil);
+        MT_LENS: LensTileClick(nil);
+        else
+          RemoveTileClick(nil);
+      end;
+    end;
+  end;
+end;
+
+procedure TMainForm.MTagsPanelClick(Sender: TObject);
+begin
+  PnlRight.Visible := True;
+  RightPages.ActivePage := TabTags;
+  SyncPanelButtons;
+  SelectionChanged;
+end;
+
+procedure TMainForm.QuitClick(Sender: TObject);
+begin
+  Close;
+end;
+
+procedure TMainForm.HelpKeysClick(Sender: TObject);
+begin
+  MessageDlg('Keyboard Shortcuts',
+    'Library and editor' + LineEnding +
+    '  Ctrl+8          star / unstar the photos in the tray' + LineEnding +
+    '  Ctrl+] / Ctrl+[  rotate clockwise / counter-clockwise' +
+    LineEnding + '  Ctrl+T          add a tag' + LineEnding +
+    '  Del             delete from disk (asks first)' + LineEnding +
+    '  Enter           open the selected photo in the editor' +
+    LineEnding + LineEnding + 'Editor' + LineEnding +
+    '  Ctrl+Z / Ctrl+Y  undo / redo' + LineEnding +
+    '  Right, Space, Page Down   next photo' + LineEnding +
+    '  Left, Backspace, Page Up  previous photo' + LineEnding +
+    '  1               actual pixels (1:1) / fit' + LineEnding +
+    '  Enter           apply the crop' + LineEnding +
+    '  Esc             leave 1:1, cancel the tool, or back to the library',
+    mtInformation, [mbOK], 0);
+end;
+
+procedure TMainForm.HelpAboutClick(Sender: TObject);
+begin
+  MessageDlg('About Pizzicato',
+    'Pizzicato: a fast photo manager in the spirit of Picasa.' +
+    LineEnding + 'Edits are kept in .picasa.ini (or .pizzi.ini); your photos are never changed.'
+    + LineEnding + LineEnding + 'AI tools: ' + IfThen(PzAIAvailable,
+    'built in (MNN), models from AI Models…', 'not in this build (make AI=1)'),
+    mtInformation, [mbOK], 0);
 end;
 
 procedure TMainForm.BuildMenus;

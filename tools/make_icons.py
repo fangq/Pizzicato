@@ -345,6 +345,20 @@ def _(c):
     c.fill()
 
 
+@icon("tab_ai")  # a chip with its pins, "AI" on it
+def _(c):
+    for k in range(3):
+        p = 44 + k * 20
+        bar(c, p, 10, p, 26, BLUE, W * 0.6)
+        bar(c, p, 102, p, 118, BLUE, W * 0.6)
+        bar(c, 10, p, 26, p, BLUE, W * 0.6)
+        bar(c, 102, p, 118, p, BLUE, W * 0.6)
+    rrect(c, 26, 26, 76, 76, 14)
+    pale(c)
+    stroke(c, BLUE, W * 0.8)
+    text(c, "AI", 64, 66, 40, GOLD)
+
+
 # painted artwork: icon name -> data/icons/painted/<file>.png
 PAINTED = {
     "addfolder": "newfolder",
