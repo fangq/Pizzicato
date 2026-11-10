@@ -55,6 +55,18 @@ model_scunet() { # denoise, high quality (Apache-2.0, cszn/SCUNet color_real_psn
     convert "$SRC/scunet/scunet_color_real_psnr.onnx" scunet_real.mnn
 }
 
+model_deblur() { # camera shake / motion blur (MIT, megvii-research/NAFNet GoPro width32)
+    # Exported from the official weights (mirrored on Hugging Face) with
+    # tools/export_nafnet.py at 512 px tiles: at 256 a large shake gets ghost
+    # edges. Needs torch + onnx: PZ_TORCH_PYTHON, default python3.
+    local py="${PZ_TORCH_PYTHON:-python3}" d="$SRC/nafnet_gopro"
+    fetch "$HF/mikestealth/nafnet-models/resolve/main/NAFNet-GoPro-width32.pth" "$d/NAFNet-GoPro-width32.pth" \
+        19394e6155d12ef6371d1d57496f87f0ec88f92bdffa27c0792690722d5d1a5c
+    [[ -f "$d/nafnet_gopro_w32_512.onnx" ]] ||
+        "$py" "$(dirname "$0")/export_nafnet.py" "$d/NAFNet-GoPro-width32.pth" 32 "$d/nafnet_gopro_w32_512.onnx" 512
+    convert "$d/nafnet_gopro_w32_512.onnx" nafnet_gopro_w32.mnn
+}
+
 model_esrgan() { # super-resolution x4 (BSD-3, xinntao/Real-ESRGAN general-x4v3; export by Qualcomm AI Hub)
     fetch "$QAI/real_esrgan_general_x4v3/releases/v0.66.0/real_esrgan_general_x4v3-onnx-float.zip" \
         "$SRC/esrgan/esrgan.zip" fc094329b24a00c936ebc1cc4c51bc59633e7dc36f4a553344342171cbd3c7cf
@@ -149,7 +161,7 @@ model_smolvlm() { # scene captions (Apache-2.0, HuggingFaceTB/SmolVLM-256M-Instr
     rm -rf "$out/onnx"
 }
 
-ALL=(nafnet scunet esrgan mobilesam lama clip faces smolvlm)
+ALL=(nafnet scunet deblur esrgan mobilesam lama clip faces smolvlm)
 for m in "${@:-${ALL[@]}}"; do
     "model_$m"
 done

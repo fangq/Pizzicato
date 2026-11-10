@@ -26,7 +26,7 @@ type
 
   TSliderKind = (skFill, skTilt, skTFill, skTHigh, skTShadow, skTTemp,
     skBright, skContrast,
-    skSharpen, skSat, skBoost, skSoft, skVignette, skDenoise);
+    skSharpen, skSat, skBoost, skSoft, skVignette, skDenoise, skDeblur);
 
   { TMainForm }
 
@@ -132,6 +132,7 @@ type
     FAIDir: string;        // on-disk results, next to the thumbnail DB
     FAIMsg, FBaseInfo: string;
     PnlDenoise: TPanel;
+    PnlDeblur: TPanel;
     ChkDenoiseHQ: TCheckBox;
     { Remove: SAM selection, then LaMa }
     PnlRemove: TPanel;
@@ -147,11 +148,16 @@ type
     procedure AIProgress(ATag: Pointer; Done, Total: Integer);
     function AIKey(P: TPzPhoto; K: TPzAIKind; W, H: Integer): string;
     function AIFind(const Key: string): TPzAIJob;
+    function AIGet(K: TPzAIKind; const Key: string; const Input: Tpz_image;
+      const MaskFile: string = ''): TPzAIJob;
     procedure SetViewerInfo;
     procedure DenoiseTileClick(Sender: TObject);
     procedure DenoiseOffClick(Sender: TObject);
     procedure DenoiseHQClick(Sender: TObject);
     procedure SetDenoise(AOn: Boolean; Amount: Double; HQ: Boolean);
+    procedure DeblurTileClick(Sender: TObject);
+    procedure DeblurOffClick(Sender: TObject);
+    procedure SetDeblur(AOn: Boolean; Amount: Double);
     procedure RemoveTileClick(Sender: TObject);
     procedure RemoveApplyClick(Sender: TObject);
     procedure RemoveCancelClick(Sender: TObject);
@@ -903,6 +909,9 @@ begin
   P.Height := 232;
   AddTile(P, 'Remove', 'remove', 'Remove a person or a thing: click it, then Remove',
     4, 156, @RemoveTileClick);
+  AddTile(P, 'AI Deblur', 'deblur',
+    'Sharpen camera shake and motion blur with a neural network (GPU)',
+    86, 156, @DeblurTileClick);
 
   PnlCropOpts := TPanel.Create(Self);
   PnlCropOpts.Parent := TS;
@@ -965,6 +974,19 @@ begin
   ChkDenoiseHQ.OnChange := @DenoiseHQClick;
   with AddButton(PnlDenoise, 'Remove', 150, Y - 2, 94, @DenoiseOffClick, 'cancel') do
     Hint := 'Take the AI denoise off';
+
+  PnlDeblur := TPanel.Create(Self);
+  PnlDeblur.Parent := TS;
+  PnlDeblur.Align := alTop;
+  PnlDeblur.Top := 1060;
+  PnlDeblur.Height := 92;
+  PnlDeblur.BevelOuter := bvNone;
+  PnlDeblur.ParentColor := True;
+  PnlDeblur.Visible := False;
+  Y := 4;
+  AddSlider(PnlDeblur, 'AI Deblur strength', 0, 100, skDeblur, Y);
+  with AddButton(PnlDeblur, 'Remove', 150, Y - 2, 94, @DeblurOffClick, 'cancel') do
+    Hint := 'Take the AI deblur off';
 
   PnlStraighten := TPanel.Create(Self);
   PnlStraighten.Parent := TS;
@@ -1797,6 +1819,7 @@ procedure TMainForm.CachePut(R: TPzResult);
 var
   E: TViewEntry;
   Lvl, i: Integer;
+  f: Double;
 begin
   if R.Flags and PZ_PREVIEW_ONLY <> 0 then
     Lvl := 1
@@ -1826,7 +1849,8 @@ begin
   CacheTrim;
   if (R.Photo = Cur) and (Lvl > FCurLevel) then
   begin
-    if (Lvl < 3) or Viewer.Zoom100 then
+    { the fitted view too when AI deblur waits for the full resolution }
+    if (Lvl < 3) or Viewer.Zoom100 or DeblurOf(Cur.Filters, f) then
       RenderCurrent;
   end;
 end;
@@ -1950,10 +1974,12 @@ var
   HistData: Tpz_hist;
   DAmt: Double;
   DKind: TPzAIKind;
-  DKey, DWhy: string;
+  DKey, Pre: string;
   DJob: TPzAIJob;
   RSteps: TStringArray;
   k: Integer;
+  Ready: Boolean;
+  A: TViewEntry;
 begin
   if Cur = nil then
     Exit;
@@ -1971,80 +1997,73 @@ begin
   if E = nil then
     Exit;
   T0 := NowSeconds;
-  if pz_copy(@E.Img, @Img) <> 0 then
-    Exit;
-  { AI denoise, the chain's first step: blend in the denoised base image,
-    or queue it on the GPU worker and show the photo as it is meanwhile }
-  FAIMsg := '';
-  if DenoiseOf(Cur.Filters, DAmt, DKind) and (E.Level >= 2) then
+  { AI deblur works at the camera's resolution only (at screen size a shake
+    is under a pixel, and the model sharpens resampling noise instead): with
+    it, the AI steps run on the full-resolution image (A), and the fitted
+    view shows their result scaled down }
+  A := E;
+  if (E.Level = 2) and DeblurOf(Cur.Filters, DAmt) then
   begin
-    DKey := AIKey(Cur, DKind, E.Img.w, E.Img.h);
-    DJob := AIFind(DKey);
+    A := CacheFind(Cur, 3);
+    if A = nil then
+    begin
+      A := E;
+      RequestFull(Cur, True);
+    end;
+  end;
+  if pz_copy(@A.Img, @Img) <> 0 then
+    Exit;
+  { the chain's AI steps, in order: denoise, deblur, removals. Each one's
+    result comes from the cache or is queued on the GPU worker; until it is
+    in, the photo shows without it and the later AI steps wait (their input
+    is its output). Pre names the steps so far, for the later ones' keys. }
+  FAIMsg := '';
+  Ready := A.Level >= 2;
+  Pre := '';
+  if Ready and DenoiseOf(Cur.Filters, DAmt, DKind) then
+  begin
+    DJob := AIGet(DKind, AIKey(Cur, DKind, A.Img.w, A.Img.h), A.Img);
     if DJob <> nil then
       PzMix(Img, DJob.Img, DAmt)
-    else if PzAIReady(DKind, DWhy) then
-    begin
-      if AIWorker = nil then
-      begin
-        AIWorker := TPzAIWorker.Create;
-        AIWorker.OnDone := @AIDone;
-        AIWorker.OnProgress := @AIProgress;
-      end;
-      if not AIWorker.Pending(DKey) then
-      begin
-        DJob := TPzAIJob.Create;
-        DJob.Kind := DKind;
-        DJob.Key := DKey;
-        DJob.Tag := Cur;
-        DJob.CachePath := FAIDir + '/' + MD5Print(MD5String(DKey)) + '.jpg';
-        pz_copy(@E.Img, @DJob.Img);
-        AIWorker.Submit(DJob);
-      end;
-      FAIMsg := Format('  ·  %s…', [PZ_AI_NAMES[DKind]]);
-    end
     else
-      FAIMsg := '  ·  AI denoise unavailable';
+      Ready := False;
+    Pre := '|d' + FmtF(DAmt) + IntToStr(Ord(DKind));
   end;
-  { AI removals, in order, each from the cache or queued }
-  RSteps := RemoveSteps(Cur.Filters);
-  if (Length(RSteps) > 0) and (E.Level >= 2) then
+  if Ready and DeblurOf(Cur.Filters, DAmt) and (A.Level < 3) then
   begin
-    DKey := AIKey(Cur, akRemove, E.Img.w, E.Img.h);
-    if DenoiseOf(Cur.Filters, DAmt, DKind) then
-      DKey := DKey + '|d' + FmtF(DAmt) + IntToStr(Ord(DKind));
+    FAIMsg := FAIMsg + '  ·  AI deblur: decoding the full resolution…';
+    Ready := False;
+  end;
+  if Ready and DeblurOf(Cur.Filters, DAmt) then
+  begin
+    DJob := AIGet(akDeblur, AIKey(Cur, akDeblur, A.Img.w, A.Img.h) + Pre, Img);
+    if DJob <> nil then
+      PzMix(Img, DJob.Img, DAmt)
+    else
+      Ready := False;
+    Pre := Pre + '|b' + FmtF(DAmt);
+  end;
+  RSteps := RemoveSteps(Cur.Filters);
+  if Ready and (Length(RSteps) > 0) then
+  begin
+    DKey := AIKey(Cur, akRemove, A.Img.w, A.Img.h) + Pre;
     for k := 0 to High(RSteps) do
     begin
       DKey := DKey + '|r' + RSteps[k];
-      DJob := AIFind(DKey);
-      if DJob <> nil then
-      begin
-        pz_free(@Img);
-        pz_copy(@DJob.Img, @Img);
-        Continue;
-      end;
-      if PzAIReady(akRemove, DWhy) then
-      begin
-        if AIWorker = nil then
-        begin
-          AIWorker := TPzAIWorker.Create;
-          AIWorker.OnDone := @AIDone;
-          AIWorker.OnProgress := @AIProgress;
-        end;
-        if not AIWorker.Pending(DKey) then
-        begin
-          DJob := TPzAIJob.Create;
-          DJob.Kind := akRemove;
-          DJob.Key := DKey;
-          DJob.Tag := Cur;
-          DJob.MaskFile := PzMaskPath(Cur.Path, StrToIntDef(RSteps[k], 0));
-          DJob.CachePath := FAIDir + '/' + MD5Print(MD5String(DKey)) + '.jpg';
-          pz_copy(@Img, @DJob.Img);
-          AIWorker.Submit(DJob);
-        end;
-        FAIMsg := FAIMsg + '  ·  AI remove…';
-      end;
-      Break;
+      DJob := AIGet(akRemove, DKey, Img, PzMaskPath(Cur.Path,
+        StrToIntDef(RSteps[k], 0)));
+      if DJob = nil then
+        Break;
+      pz_free(@Img);
+      pz_copy(@DJob.Img, @Img);
     end;
+  end;
+  { back to screen size for the fitted view }
+  if (A <> E) and ((Img.w <> E.Img.w) or (Img.h <> E.Img.h)) then
+  begin
+    pz_resize(@Img, E.Img.w, E.Img.h, @Tmp);
+    pz_free(@Img);
+    Img := Tmp;
   end;
   { the selection while removing: red over the subject }
   if FRemoveMode and (FRmMask <> nil) and (FRmW > 0) and (FRmH > 0) then
@@ -2116,6 +2135,42 @@ function TMainForm.AIKey(P: TPzPhoto; K: TPzAIKind; W, H: Integer): string;
 begin
   Result := Format('%s|%d|%d|%s|%dx%d|%d', [P.Path, P.MTime, P.Size,
     ExtractFileName(PzAIModelFile(K)), W, H, RawFlags]);
+end;
+
+{ an AI result from the cache; else nil, and it is queued on the GPU worker
+  (from a copy of Input) unless it is already on the way }
+function TMainForm.AIGet(K: TPzAIKind; const Key: string; const Input: Tpz_image;
+  const MaskFile: string): TPzAIJob;
+var
+  J: TPzAIJob;
+  Why: string;
+begin
+  Result := AIFind(Key);
+  if Result <> nil then
+    Exit;
+  if not PzAIReady(K, Why) then
+  begin
+    FAIMsg := FAIMsg + Format('  ·  %s unavailable', [PZ_AI_NAMES[K]]);
+    Exit;
+  end;
+  if AIWorker = nil then
+  begin
+    AIWorker := TPzAIWorker.Create;
+    AIWorker.OnDone := @AIDone;
+    AIWorker.OnProgress := @AIProgress;
+  end;
+  if not AIWorker.Pending(Key) then
+  begin
+    J := TPzAIJob.Create;
+    J.Kind := K;
+    J.Key := Key;
+    J.Tag := Cur;
+    J.MaskFile := MaskFile;
+    J.CachePath := FAIDir + '/' + MD5Print(MD5String(Key)) + '.jpg';
+    pz_copy(@Input, @J.Img);
+    AIWorker.Submit(J);
+  end;
+  FAIMsg := FAIMsg + Format('  ·  %s…', [PZ_AI_NAMES[K]]);
 end;
 
 function TMainForm.AIFind(const Key: string): TPzAIJob;
@@ -2217,6 +2272,58 @@ begin
     SetDenoise(True, 0.8, False)
   else
     LoadSlidersFromChain;
+end;
+
+{ the deblur step goes right after the denoise step (or first): it works on
+  the camera's image, denoised, before the other edits }
+procedure TMainForm.SetDeblur(AOn: Boolean; Amount: Double);
+var
+  C: TPzChain;
+  i, At: Integer;
+begin
+  if Cur = nil then
+    Exit;
+  Cur.Folder.EnsureIni;
+  C := ParseChain(Cur.Filters);
+  At := 0;
+  if (Length(C) > 0) and (C[0].Name = 'pzdenoise') then
+    At := 1;
+  if (At < Length(C)) and (C[At].Name = 'pzdeblur') then
+  begin
+    for i := At to High(C) - 1 do
+      C[i] := C[i + 1];
+    SetLength(C, Length(C) - 1);
+  end;
+  if AOn then
+  begin
+    SetLength(C, Length(C) + 1);
+    for i := High(C) downto At + 1 do
+      C[i] := C[i - 1];
+    C[At] := MakeFilter('pzdeblur', [FmtF(Amount)]);
+  end;
+  Cur.Filters := ChainToString(C);
+  EditsChanged(Cur);
+  LoadSlidersFromChain;
+end;
+
+procedure TMainForm.DeblurTileClick(Sender: TObject);
+var
+  Why: string;
+  A: Double;
+begin
+  if Cur = nil then
+    Exit;
+  if not PzAIReady(akDeblur, Why) and not GetModel('deblur', 'AI Deblur', Why) then
+    Exit;
+  if not DeblurOf(Cur.Filters, A) then
+    SetDeblur(True, 1)
+  else
+    LoadSlidersFromChain;
+end;
+
+procedure TMainForm.DeblurOffClick(Sender: TObject);
+begin
+  SetDeblur(False, 0);
 end;
 
 procedure TMainForm.RemoveTileClick(Sender: TObject);
@@ -2354,7 +2461,8 @@ begin
   Cur.Folder.EnsureIni;
   C := ParseChain(Cur.Filters);
   At := 0;
-  while (At < Length(C)) and ((C[At].Name = 'pzdenoise') or (C[At].Name = 'pzremove')) do
+  while (At < Length(C)) and ((C[At].Name = 'pzdenoise') or
+      (C[At].Name = 'pzdeblur') or (C[At].Name = 'pzremove')) do
     Inc(At);
   SetLength(C, Length(C) + 1);
   for i := High(C) downto At + 1 do
@@ -2463,6 +2571,12 @@ begin
         Sliders[skDenoise].Position := Round(DA * 100);
         ChkDenoiseHQ.Checked := DK = akDenoiseHQ;
       end;
+    end;
+    if PnlDeblur <> nil then
+    begin
+      PnlDeblur.Visible := (Cur <> nil) and DeblurOf(Cur.Filters, DA);
+      if PnlDeblur.Visible then
+        Sliders[skDeblur].Position := Round(DA * 100);
     end;
     FUpdatingUI := False;
   end;
@@ -2596,11 +2710,16 @@ begin
     SetDenoise(True, Sliders[skDenoise].Position / 100, ChkDenoiseHQ.Checked);
     Exit;
   end;
+  if K = skDeblur then
+  begin
+    SetDeblur(True, Sliders[skDeblur].Position / 100);
+    Exit;
+  end;
   { switching to a different filter kind: reset the other sliders so the UI
     shows what the new last step contains }
   FUpdatingUI := True;
   for Other := Low(TSliderKind) to High(TSliderKind) do
-    if (Other <> K) and (Other <> skDenoise) then
+    if (Other <> K) and not (Other in [skDenoise, skDeblur]) then
       case K of
         skTFill, skTHigh, skTShadow, skTTemp:
           if not (Other in [skTFill, skTHigh, skTShadow, skTTemp]) then

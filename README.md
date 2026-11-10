@@ -58,6 +58,10 @@ pixel kernels).
   with `make AI=1`):
   * **AI Denoise** (Basic Fixes): NAFNet, or SCUNet with "High quality",
     with a strength slider. Results are cached on disk.
+  * **AI Deblur** (Basic Fixes): camera shake and motion blur (NAFNet trained
+    on GoPro), with a strength slider. It runs on the full-resolution image,
+    about 17 s for 16 MP on a TITAN V, after AI Denoise when both are on. It
+    works best on mild to moderate shake.
   * **Remove**: click a person or a thing (MobileSAM selects it, shown in
     red), then Remove fills it in (LaMa).
   * **Upscale on export**: 2× or 4× with Real-ESRGAN, after the crop, so a
@@ -125,7 +129,7 @@ GPU auto-tuning caches go next to the thumbnail DB. `PZ_AI_GPU=1` or
 `PZ_AI_GPU=1:0` (platform:device) picks a GPU, and `PZ_AI_DEVICE=cpu` forces
 the CPU. Plain `make` builds without MNN, and the AI tools then say so.
 
-All the models have GPL-compatible licences: NAFNet (MIT), SCUNet
+All the models have GPL-compatible licences: NAFNet (MIT, denoise and deblur), SCUNet
 (Apache-2.0), Real-ESRGAN (BSD-3), MobileSAM (Apache-2.0), LaMa (Apache-2.0),
 CLIP ViT-B/32 (MIT), YuNet (MIT), SFace (Apache-2.0) and SmolVLM-256M
 (Apache-2.0).
@@ -196,7 +200,7 @@ the GPU only once there is work.
 | `sat`, `Boost`, `bw`, `sepia`, `warm`, `unsharp2` | rendered |
 | `retouch` | kept, **not rendered** (Picasa stores the retouch data elsewhere) |
 | `pzbc` (brightness/contrast), `pzvignette`, `pzsoft` | Pizzicato extensions |
-| `pzdenoise`, `pzremove` (masks in the album's `.pizzicato/`) | Pizzicato AI extensions |
+| `pzdenoise`, `pzdeblur`, `pzremove` (masks in the album's `.pizzicato/`) | Pizzicato AI extensions |
 | `faces=rect64(…),<hash>`, `[Contacts2] <hash>=Name;;` | written when a person is named |
 
 The filter maths approximates Picasa's look and is not a bit-exact clone.
@@ -211,7 +215,7 @@ the top of `src/pzrender.pas` and in `core/pzcore.c`.
     core/pzbench.c     command-line timing tool for the core
     core/pzai.cpp      AI models on MNN (tiling, CLIP, faces, SAM, LaMa, SmolVLM); C ABI in pzai.h
     core/pzai_stub.c   the same API without MNN (plain `make`); core/pzai_cli = test tool
-    src/pzai.pas       AI bindings, the GPU worker thread, denoise/remove/upscale
+    src/pzai.pas       AI bindings, the GPU worker thread, denoise/deblur/remove/upscale
     src/pzsearch.pas   smart search: CLIP indexer + in-memory int8 index
     src/pzfaces.pas    People: face indexer, groups, persons
     src/pzcaption.pas  scene summaries: SmolVLM caption indexer

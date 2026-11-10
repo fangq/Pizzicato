@@ -616,6 +616,28 @@ def _(c):
     sparkle(c, 100, 28, 24)
 
 
+@icon("deblur")  # AI deblur: a shaken ball with motion trails turned crisp
+def _(c):
+    photo(c, 8, 30, 96, 76, sun=None)
+    c.save()
+    rrect(c, 8, 30, 96, 76, 14)
+    c.clip()
+    for k, a in enumerate((0.18, 0.32, 0.5)):
+        c.arc(42 + k * 9, 62, 13, 0, 2 * math.pi)
+        c.set_source_rgba(0.15, 0.15, 0.25, a)
+        c.fill()
+    for y in (52, 62, 72):
+        c.move_to(16, y)
+        c.line_to(36, y)
+    c.set_line_width(W * 0.45)
+    c.set_line_cap(cairo.LINE_CAP_ROUND)
+    c.set_source_rgba(0.15, 0.15, 0.25, 0.45)
+    c.stroke()
+    c.restore()
+    dot(c, 70, 62, 13, ORANGE)
+    sparkle(c, 100, 28, 24)
+
+
 @icon("upscale")  # AI upscale: a small and a large frame with an arrow
 def _(c):
     rrect(c, 10, 66, 42, 42, 8)

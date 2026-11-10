@@ -23,13 +23,14 @@ mkdir -p "$PZ_DIST"
 declare -A FILES=(
     [denoise]="nafnet_sidd.mnn"
     [denoise-hq]="scunet_real.mnn"
+    [deblur]="nafnet_gopro_w32.mnn"
     [upscale]="esrgan_x4v3.mnn"
     [remove]="mobilesam_enc.mnn mobilesam_dec2.mnn mobilesam_dec3.mnn mobilesam_dec4.mnn mobilesam_dec5.mnn mobilesam_dec6.mnn lama.mnn"
     [search]="clip_vision.mnn clip_text.mnn clip_vocab.json clip_merges.txt"
     [faces]="face_yunet.mnn face_sface.mnn"
     [captions]="smolvlm256m/config.json smolvlm256m/llm_config.json smolvlm256m/llm.mnn smolvlm256m/llm.mnn.weight smolvlm256m/visual.mnn smolvlm256m/visual.mnn.weight smolvlm256m/tokenizer.mtok smolvlm256m/embeddings_bf16.bin"
 )
-ALL=(denoise denoise-hq upscale remove search faces captions)
+ALL=(denoise denoise-hq deblur upscale remove search faces captions)
 
 for b in "${@:-${ALL[@]}}"; do
     [[ -n "${FILES[$b]:-}" ]] || { echo "unknown bundle $b" >&2; exit 1; }

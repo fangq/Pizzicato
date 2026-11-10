@@ -56,14 +56,14 @@ type
     function Cancelled: Boolean;
   end;
 
-  TPzAIKind = (akDenoise, akDenoiseHQ, akUpscale, akRemove);
+  TPzAIKind = (akDenoise, akDenoiseHQ, akUpscale, akRemove, akDeblur);
 
   TPzAIProgressEvent = procedure(Done, Total: Integer) of object;
 
 const
   PZ_AI_NAMES: array[TPzAIKind] of string =
     ('AI denoise', 'AI denoise (HQ)', 'AI upscale',
-    'AI remove');
+    'AI remove', 'AI deblur');
 
 { built with MNN }
 function PzAIAvailable: Boolean;
@@ -83,6 +83,9 @@ function PzAILastError: string;
 procedure PzMix(var Img: Tpz_image; const Other: Tpz_image; Amount: Double);
 { the chain's AI denoise step (pzdenoise=1,<amount>,<hq>;, always first) }
 function DenoiseOf(const Filters: string; out Amount: Double; out K: TPzAIKind): Boolean;
+{ the chain's AI deblur step (pzdeblur=1,<amount>;), first or right after
+  pzdenoise: camera shake and motion blur, on the denoised image }
+function DeblurOf(const Filters: string; out Amount: Double): Boolean;
 { AI upscale by 2 or 4 in this thread (Real-ESRGAN is x4; x2 resamples its
   result down). Outputs are capped at MaxMP megapixels: a larger request is
   scaled down first. Returns 0, 1 cancelled, <0 error. }
@@ -180,10 +183,12 @@ uses
 
 const
   MODEL_FILES: array[TPzAIKind] of string = ('nafnet_sidd.mnn', 'scunet_real.mnn',
-    'esrgan_x4v3.mnn', 'lama.mnn');
+    'esrgan_x4v3.mnn', 'lama.mnn', 'nafnet_gopro_w32.mnn');
   { overlap between tiles, in input pixels }
-  MODEL_OVERLAP: array[TPzAIKind] of Integer = (32, 32, 8, 0);
-  MODEL_TILE: array[TPzAIKind] of Integer = (0, 256, 0, -1);
+  MODEL_OVERLAP: array[TPzAIKind] of Integer = (32, 32, 8, 0, 64);
+  { 0: the model's own size; the deblur model is exported at 512 px (at 256
+    it has too little context for a large shake and makes ghost edges) }
+  MODEL_TILE: array[TPzAIKind] of Integer = (0, 256, 0, -1, 0);
 
 { TPzWorkList }
 
@@ -428,6 +433,24 @@ begin
   end;
 end;
 
+function DeblurOf(const Filters: string; out Amount: Double): Boolean;
+var
+  C: TPzChain;
+  i: Integer;
+begin
+  Amount := 0;
+  Result := False;
+  if Pos('pzdeblur', Filters) = 0 then
+    Exit;
+  C := ParseChain(Filters);
+  i := 0;
+  if (Length(C) > 0) and (C[0].Name = 'pzdenoise') then
+    i := 1;
+  Result := (i < Length(C)) and (C[i].Name = 'pzdeblur');
+  if Result then
+    Amount := FArg(C[i], 0, 1);
+end;
+
 function PzUpscale(var Img: Tpz_image; Scale: Integer; Cancel: PInteger;
   MaxMP: Double): Integer;
 var
@@ -483,6 +506,16 @@ begin
     if pz_copy(@Img, @D) = 0 then
     begin
       if PzAIRun(K, D, Cancel) = 0 then
+        PzMix(Img, D, A);
+      pz_free(@D);
+    end;
+  end;
+  if DeblurOf(Filters, A) then
+  begin
+    PzInit(D);
+    if pz_copy(@Img, @D) = 0 then
+    begin
+      if PzAIRun(akDeblur, D, Cancel) = 0 then
         PzMix(Img, D, A);
       pz_free(@D);
     end;
