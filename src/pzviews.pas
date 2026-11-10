@@ -1671,7 +1671,16 @@ begin
         if FitPointToImage(X, Y, FStartU, FStartV) and Assigned(FOnZoomAt) then
           FOnZoomAt(Self, FStartU, FStartV);
       end
-      else if FZoom100 and not (ssDouble in Shift) then
+      else if FZoom100 and (ssDouble in Shift) then
+      begin
+        { double-click at 1:1: back to the fitted view }
+        FIgnoreUp := True;
+        FDragging := False;
+        Cursor := FHandCursor;
+        if Assigned(FOnUnzoom) then
+          FOnUnzoom(Self);
+      end
+      else if FZoom100 then
       begin
         FDragging := True;
         FMoved := False;
@@ -1733,9 +1742,6 @@ begin
   begin
     FDragging := False;
     Cursor := FHandCursor;
-    { a click without a drag goes back to the fitted view }
-    if not FMoved and Assigned(FOnUnzoom) then
-      FOnUnzoom(Self);
     Exit;
   end;
   FDragging := False;

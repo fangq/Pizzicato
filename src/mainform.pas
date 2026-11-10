@@ -2198,7 +2198,7 @@ begin
     3: Info := 'full resolution';
   end;
   if Viewer.Zoom100 then
-    Info := '1:1 (drag to move, click to fit) · ' + Info
+    Info := '1:1 (drag to move, double-click to fit) · ' + Info
   else
     Info := 'fit · ' + Info;
   FBaseInfo := Format('%dx%d  %s  ·  %s  ·  render %.0f ms',
@@ -5034,6 +5034,7 @@ begin
     '  Right, Space, Page Down   next photo' + LineEnding +
     '  Left, Backspace, Page Up  previous photo' + LineEnding +
     '  1               actual pixels (1:1) / fit' + LineEnding +
+    '  double-click    on the photo: 1:1 there / fit' + LineEnding +
     '  Enter           apply the crop' + LineEnding +
     '  Esc             leave 1:1, cancel the tool, or back to the library',
     mtInformation, [mbOK], 0);
