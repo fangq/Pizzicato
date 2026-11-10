@@ -28,7 +28,7 @@ const
     "...&file=" prefix works as well as a directory URL ending in /) }
   PZ_MODELS_URL_DEFAULT = '';
 
-  PZ_BUNDLES: array[0..7] of TPzBundle = (
+  PZ_BUNDLES: array[0..8] of TPzBundle = (
     (Name: 'denoise'; Title: 'AI Denoise'; Zip: 'pizzicato-denoise-v1.zip';
     Bytes: 214624528; Sha256:
     '2e954b40f9af3272cfb878c2f3b0cb6def03e9da8ede202073aaea3339f6dd92';
@@ -42,6 +42,10 @@ const
     Bytes: 31971396; Sha256:
     '9077e191f921c5bad4050124eb8bce696485f79e9e87010179add9a07a039be3';
     Files: 'nafnet_gopro_w32.mnn'),
+    (Name: 'lensblur'; Title: 'AI Lens Blur (depth)'; Zip: 'pizzicato-lensblur-v1.zip';
+    Bytes: 45878572; Sha256:
+    'dd4a93a5dbb3578109f4c514c1c15d147dc76e23a797f4fcbab4a7aa7c2a1544';
+    Files: 'depth_anything_v2s.mnn'),
     (Name: 'upscale'; Title: 'AI Upscale (on export)'; Zip: 'pizzicato-upscale-v1.zip';
     Bytes: 2293860; Sha256:
     'c2bf830b82591c29ab2b39426a3d0151d24ff8ab276579231015f270ba2d13d0';
@@ -144,7 +148,7 @@ end;
 function PzBundleOfKind(K: TPzAIKind): string;
 const
   N: array[TPzAIKind] of string = ('denoise', 'denoise-hq', 'upscale', 'remove',
-    'deblur');
+    'deblur', 'lensblur');
 begin
   Result := N[K];
 end;

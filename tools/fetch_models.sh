@@ -67,6 +67,26 @@ model_deblur() { # camera shake / motion blur (MIT, megvii-research/NAFNet GoPro
     convert "$d/nafnet_gopro_w32_512.onnx" nafnet_gopro_w32.mnn
 }
 
+model_depth() { # lens blur depth maps (Apache-2.0, Depth Anything V2 Small; ONNX export by onnx-community)
+    # Only the Small model is Apache-2.0 (Base/Large are CC BY-NC). MNN
+    # mis-converts its dynamic shapes: fix the input to 518 x 518 and
+    # simplify first (python3 onnx + onnxsim).
+    local d="$SRC/depth"
+    fetch "$HF/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx" \
+        "$d/model.onnx" afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c
+    [[ -f "$d/depth_518.onnx" ]] || python3 - "$d" <<'PY'
+import sys, onnx, onnxsim
+d = sys.argv[1]
+m = onnx.load(d + "/model.onnx")
+for k, v in enumerate([1, 3, 518, 518]):
+    x = m.graph.input[0].type.tensor_type.shape.dim[k]; x.ClearField("dim_param"); x.dim_value = v
+m, ok = onnxsim.simplify(m)
+assert ok
+onnx.save(m, d + "/depth_518.onnx")
+PY
+    convert "$d/depth_518.onnx" depth_anything_v2s.mnn
+}
+
 model_esrgan() { # super-resolution x4 (BSD-3, xinntao/Real-ESRGAN general-x4v3; export by Qualcomm AI Hub)
     fetch "$QAI/real_esrgan_general_x4v3/releases/v0.66.0/real_esrgan_general_x4v3-onnx-float.zip" \
         "$SRC/esrgan/esrgan.zip" fc094329b24a00c936ebc1cc4c51bc59633e7dc36f4a553344342171cbd3c7cf
@@ -161,7 +181,7 @@ model_smolvlm() { # scene captions (Apache-2.0, HuggingFaceTB/SmolVLM-256M-Instr
     rm -rf "$out/onnx"
 }
 
-ALL=(nafnet scunet deblur esrgan mobilesam lama clip faces smolvlm)
+ALL=(nafnet scunet deblur depth esrgan mobilesam lama clip faces smolvlm)
 for m in "${@:-${ALL[@]}}"; do
     "model_$m"
 done

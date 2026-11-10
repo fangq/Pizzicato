@@ -9,6 +9,9 @@
  *   pzai_cli [-d ...] --clip-text text.mnn vocab.json merges.txt "words" out.f32
  *   pzai_cli [-d ...] --faces yunet.mnn sface.mnn photo out.txt   (boxes + embeddings)
  *   pzai_cli [-d ...] --caption smolvlm_dir photo...   (one caption per photo)
+ *   pzai_cli [-d ...] [-t size] --lensblur depth.mnn photo "x,y" amount out.jpg
+ *       (focus at x,y -- 0..1 of the photo -- and blur by depth; amount 0..1;
+ *        the photo at full size, or fitted in size x size; also out.depth.png)
  *   pzai_cli [-d ...] --remove sam_enc.mnn sam_dec.mnn lama.mnn photo "x,y" out.jpg
  *       (select the subject at x,y -- 0..1 of the photo -- and remove it;
  *        also writes out.jpg.mask.png-like out.mask.pgm)
@@ -67,6 +70,8 @@ int main(int argc, char** argv) {
             clip = 4;
         } else if (!strcmp(argv[i], "--caption")) {
             clip = 5;
+        } else if (!strcmp(argv[i], "--lensblur")) {
+            clip = 6;
         } else if (na < 64) {
             a[na++] = argv[i];
         }
@@ -123,6 +128,63 @@ int main(int argc, char** argv) {
 
     double t0 = now();
     pz_ai* h;
+
+    if (clip == 6) {
+        pz_image img = {0, 0, NULL}, dep = {0, 0, NULL};
+        pz_meta meta;
+        float fx, fy;
+        char dp[1024];
+
+        if (na < 5 || pz_ai_open(a[0], device, -1, 0, &h)) {
+            fprintf(stderr, "open: %s\n", pz_ai_error());
+            return 1;
+        }
+
+        if (pz_load(a[1], tile, tile, tile > 0 ? 0 : PZ_RAW_FULL, &img, &meta) != 0 ||
+                sscanf(a[2], "%f,%f", &fx, &fy) != 2) {
+            fprintf(stderr, "cannot load %s or parse %s\n", a[1], a[2]);
+            return 1;
+        }
+
+        int dw = img.w >= img.h ? 1024 : 1024 * img.w / img.h;
+        int dh = img.w >= img.h ? 1024 * img.h / img.w : 1024;
+        int k;
+
+        for (k = 0; k < 2; k++) {
+            pz_free(&dep);
+            t0 = now();
+
+            if (pz_ai_depth(h, &img, dw, dh, &dep) != 0) {
+                fprintf(stderr, "depth: %s\n", pz_ai_error());
+                return 1;
+            }
+
+            fprintf(stderr, "  depth %d: %.1f ms (%s)\n", k, (now() - t0) * 1e3, pz_ai_backend(h));
+        }
+
+        snprintf(dp, sizeof(dp), "%s.depth.png", a[4]);
+        unsigned char* g = malloc((size_t)dep.w * dep.h);
+
+        for (k = 0; k < dep.w * dep.h; k++) {
+            g[k] = dep.px[k] & 255;
+        }
+
+        pz_save_png_gray(dp, dep.w, dep.h, g);
+        free(g);
+        t0 = now();
+
+        if (pz_lensblur(&img, &dep, fx, fy, (float)atof(a[3])) != 0) {
+            fprintf(stderr, "lens blur: out of memory\n");
+            return 1;
+        }
+
+        fprintf(stderr, "  lens blur %dx%d: %.1f ms\n", img.w, img.h, (now() - t0) * 1e3);
+        pz_save_jpeg(a[4], &img, quality);
+        pz_free(&img);
+        pz_free(&dep);
+        pz_ai_close(h);
+        return 0;
+    }
 
     if (clip == 4) {
         pz_ai* enc, *dec, *lama;

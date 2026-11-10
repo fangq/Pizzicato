@@ -166,3 +166,12 @@ int pz_ai_caption(pz_ai* h, const pz_image* img, char* text, int max) {
 
     return -1;
 }
+
+int pz_ai_depth(pz_ai* h, const pz_image* img, int ow, int oh, pz_image* out) {
+    (void)h;
+    (void)img;
+    (void)ow;
+    (void)oh;
+    (void)out;
+    return -1;
+}

@@ -638,6 +638,21 @@ def _(c):
     sparkle(c, 100, 28, 24)
 
 
+@icon("lensblur")  # AI lens blur: a sharp subject before soft bokeh discs
+def _(c):
+    photo(c, 8, 30, 96, 76, sun=None)
+    c.save()
+    rrect(c, 8, 30, 96, 76, 14)
+    c.clip()
+    for x, y, r, a in ((26, 46, 9, 0.35), (50, 40, 7, 0.28), (86, 50, 10, 0.3), (34, 70, 6, 0.22)):
+        c.arc(x, y, r, 0, 2 * math.pi)
+        c.set_source_rgba(1.0, 0.85, 0.45, a)
+        c.fill()
+    c.restore()
+    dot(c, 64, 76, 15, ORANGE)
+    sparkle(c, 100, 28, 24)
+
+
 @icon("upscale")  # AI upscale: a small and a large frame with an arrow
 def _(c):
     rrect(c, 10, 66, 42, 42, 8)

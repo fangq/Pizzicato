@@ -1290,6 +1290,79 @@ extern "C" int pz_ai_face_embed(pz_ai* h, const pz_image* img, const pz_face* f,
     return run_embed(h, emb);
 }
 
+/* ---------------- depth ---------------- */
+
+extern "C" int pz_ai_depth(pz_ai* h, const pz_image* img, int ow, int oh, pz_image* out) {
+    g_err.clear();
+
+    if (!h || !img || !img->px || img->w < 2 || img->h < 2 || ow < 1 || oh < 1) {
+        return fail("no image");
+    }
+
+    /* Depth Anything V2 Small, exported at 518 x 518 (37 x 37 patches of 14):
+     * the photo squashed to it, ImageNet mean and deviation */
+    const int S = 518;
+
+    if (shape_input(h, {1, 3, S, S}) != 0) {
+        return -1;
+    }
+
+    pz_image r = {0, 0, NULL};
+
+    if (pz_resize(img, S, S, &r) != 0) {
+        return fail("out of memory");
+    }
+
+    const float mean[3] = {0.485f, 0.456f, 0.406f};
+    const float stdv[3] = {0.229f, 0.224f, 0.225f};
+    float* t = h->hin->host<float>();
+
+    for (int i = 0; i < S * S; i++) {
+        uint32_t p = r.px[i];
+        float c[3] = {((p >> 16) & 255) / 255.f, ((p >> 8) & 255) / 255.f, (p & 255) / 255.f};
+
+        for (int k = 0; k < 3; k++) {
+            t[(size_t)k * S * S + i] = (c[k] - mean[k]) / stdv[k];
+        }
+    }
+
+    if (forward(h) != 0) {
+        pz_free(&r);
+        return -1;
+    }
+
+    std::vector<int> os = h->out->shape();
+    size_t n = 1;
+
+    for (int d : os) {
+        n *= d;
+    }
+
+    if (n != (size_t)S * S) {
+        pz_free(&r);
+        return fail("unexpected depth output shape");
+    }
+
+    /* relative inverse depth (larger = nearer), stretched to 0..255 between
+     * its 0.5th and 99.5th percentiles */
+    const float* o = h->hout->host<float>();
+    std::vector<float> v(o, o + n);
+    std::nth_element(v.begin(), v.begin() + n / 200, v.end());
+    float lo = v[n / 200];
+    std::nth_element(v.begin(), v.begin() + n - 1 - n / 200, v.end());
+    float hi = v[n - 1 - n / 200];
+    float sc = hi > lo ? 255.f / (hi - lo) : 0.f;
+
+    for (size_t i = 0; i < n; i++) {
+        int g = (int)lrintf(std::min(255.f, std::max(0.f, (o[i] - lo) * sc)));
+        r.px[i] = 0xFF000000u | ((uint32_t)g << 16) | ((uint32_t)g << 8) | (uint32_t)g;
+    }
+
+    int rc = pz_resize(&r, ow, oh, out);
+    pz_free(&r);
+    return rc == 0 ? 0 : fail("out of memory");
+}
+
 /* ---------------- SAM and LaMa ---------------- */
 
 /* fill a named input from floats (resizing it to shp first) */

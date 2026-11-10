@@ -78,6 +78,8 @@ procedure pz_warm(img: Ppz_image); cdecl; external;
 procedure pz_sharpen(img: Ppz_image; amount, radius: cfloat); cdecl; external;
 procedure pz_softfocus(img: Ppz_image; amount: cfloat); cdecl; external;
 procedure pz_vignette(img: Ppz_image; amount: cfloat); cdecl; external;
+function pz_lensblur(img: Ppz_image; depth: Ppz_image; fx, fy, amount: cfloat): cint;
+  cdecl; external;
 function pz_crop(img: Ppz_image; l, t, r, b: cfloat): cint; cdecl; external;
 function pz_tilt(img: Ppz_image; degrees: cfloat): cint; cdecl; external;
 procedure pz_set_threads(n: cint); cdecl; external;

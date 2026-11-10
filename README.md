@@ -62,6 +62,10 @@ pixel kernels).
     on GoPro), with a strength slider. It runs on the full-resolution image,
     about 17 s for 16 MP on a TITAN V, after AI Denoise when both are on. It
     works best on mild to moderate shake.
+  * **AI Lens Blur** (Basic Fixes): blur by depth, like a wide aperture.
+    Click where the photo should stay sharp; the slider sets how strong the
+    blur is. Depth comes from Depth Anything V2 Small (about 50 ms); the blur
+    itself is C, 0.2 s for 16 MP, so changing the focus or the amount is quick.
   * **Remove**: click a person or a thing (MobileSAM selects it, shown in
     red), then Remove fills it in (LaMa).
   * **Upscale on export**: 2× or 4× with Real-ESRGAN, after the crop, so a
@@ -131,7 +135,7 @@ the CPU. Plain `make` builds without MNN, and the AI tools then say so.
 
 All the models have GPL-compatible licences: NAFNet (MIT, denoise and deblur), SCUNet
 (Apache-2.0), Real-ESRGAN (BSD-3), MobileSAM (Apache-2.0), LaMa (Apache-2.0),
-CLIP ViT-B/32 (MIT), YuNet (MIT), SFace (Apache-2.0) and SmolVLM-256M
+CLIP ViT-B/32 (MIT), Depth Anything V2 Small (Apache-2.0), YuNet (MIT), SFace (Apache-2.0) and SmolVLM-256M
 (Apache-2.0).
 `tests/ai_parity.py` and `tests/clip_parity.py` check the converted models
 against onnxruntime.
@@ -200,7 +204,7 @@ the GPU only once there is work.
 | `sat`, `Boost`, `bw`, `sepia`, `warm`, `unsharp2` | rendered |
 | `retouch` | kept, **not rendered** (Picasa stores the retouch data elsewhere) |
 | `pzbc` (brightness/contrast), `pzvignette`, `pzsoft` | Pizzicato extensions |
-| `pzdenoise`, `pzdeblur`, `pzremove` (masks in the album's `.pizzicato/`) | Pizzicato AI extensions |
+| `pzdenoise`, `pzdeblur`, `pzremove` (masks in the album's `.pizzicato/`), `pzlensblur` | Pizzicato AI extensions |
 | `faces=rect64(…),<hash>`, `[Contacts2] <hash>=Name;;` | written when a person is named |
 
 The filter maths approximates Picasa's look and is not a bit-exact clone.

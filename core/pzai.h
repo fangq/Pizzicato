@@ -97,6 +97,10 @@ int  pz_ai_sam_mask(pz_ai* dec, const float* emb, int w, int h, const float* pts
  * and the result is blended back with a soft edge. In place. */
 int  pz_ai_inpaint(pz_ai* lama, pz_image* img, const unsigned char* mask);
 
+/* Depth Anything V2 (opened with tile < 0): the photo's relative depth as a
+ * gray ow x oh image, 255 = nearest, 0 = farthest (stretched per photo) */
+int  pz_ai_depth(pz_ai* h, const pz_image* img, int ow, int oh, pz_image* out);
+
 /* ---- scene captions (SmolVLM-256M on MNN-LLM) ----
  * dir holds the MNN-LLM export (config.json, llm.mnn, visual.mnn, ...).
  * Needs an MNN built with MNN_LLM=1; otherwise open fails. */

@@ -56,14 +56,14 @@ type
     function Cancelled: Boolean;
   end;
 
-  TPzAIKind = (akDenoise, akDenoiseHQ, akUpscale, akRemove, akDeblur);
+  TPzAIKind = (akDenoise, akDenoiseHQ, akUpscale, akRemove, akDeblur, akDepth);
 
   TPzAIProgressEvent = procedure(Done, Total: Integer) of object;
 
 const
   PZ_AI_NAMES: array[TPzAIKind] of string =
     ('AI denoise', 'AI denoise (HQ)', 'AI upscale',
-    'AI remove', 'AI deblur');
+    'AI remove', 'AI deblur', 'AI lens blur');
 
 { built with MNN }
 function PzAIAvailable: Boolean;
@@ -86,6 +86,12 @@ function DenoiseOf(const Filters: string; out Amount: Double; out K: TPzAIKind):
 { the chain's AI deblur step (pzdeblur=1,<amount>;), first or right after
   pzdenoise: camera shake and motion blur, on the denoised image }
 function DeblurOf(const Filters: string; out Amount: Double): Boolean;
+{ the chain's AI lens blur step (pzlensblur=1,<x>,<y>,<amount>;), after the
+  other AI steps: focus at x, y (0..1 of the upright camera image) }
+function LensBlurOf(const Filters: string; out X, Y, Amount: Double): Boolean;
+{ Img := its depth map (Depth Anything V2, gray, 255 = nearest, at most
+  1024 px), in this thread. Returns 0, <0 error. }
+function PzAIDepth(var Img: Tpz_image): Integer;
 { AI upscale by 2 or 4 in this thread (Real-ESRGAN is x4; x2 resamples its
   result down). Outputs are capped at MaxMP megapixels: a larger request is
   scaled down first. Returns 0, 1 cancelled, <0 error. }
@@ -183,12 +189,12 @@ uses
 
 const
   MODEL_FILES: array[TPzAIKind] of string = ('nafnet_sidd.mnn', 'scunet_real.mnn',
-    'esrgan_x4v3.mnn', 'lama.mnn', 'nafnet_gopro_w32.mnn');
+    'esrgan_x4v3.mnn', 'lama.mnn', 'nafnet_gopro_w32.mnn', 'depth_anything_v2s.mnn');
   { overlap between tiles, in input pixels }
-  MODEL_OVERLAP: array[TPzAIKind] of Integer = (32, 32, 8, 0, 64);
+  MODEL_OVERLAP: array[TPzAIKind] of Integer = (32, 32, 8, 0, 64, 0);
   { 0: the model's own size; the deblur model is exported at 512 px (at 256
     it has too little context for a large shake and makes ghost edges) }
-  MODEL_TILE: array[TPzAIKind] of Integer = (0, 256, 0, -1, 0);
+  MODEL_TILE: array[TPzAIKind] of Integer = (0, 256, 0, -1, 0, -1);
 
 { TPzWorkList }
 
@@ -451,6 +457,31 @@ begin
     Amount := FArg(C[i], 0, 1);
 end;
 
+function LensBlurOf(const Filters: string; out X, Y, Amount: Double): Boolean;
+var
+  C: TPzChain;
+  i: Integer;
+begin
+  X := 0.5;
+  Y := 0.5;
+  Amount := 0;
+  Result := False;
+  if Pos('pzlensblur', Filters) = 0 then
+    Exit;
+  C := ParseChain(Filters);
+  i := 0;
+  while (i < Length(C)) and ((C[i].Name = 'pzdenoise') or
+      (C[i].Name = 'pzdeblur') or (C[i].Name = 'pzremove')) do
+    Inc(i);
+  Result := (i < Length(C)) and (C[i].Name = 'pzlensblur');
+  if Result then
+  begin
+    X := EnsureRange(FArg(C[i], 0, 0.5), 0, 1);
+    Y := EnsureRange(FArg(C[i], 1, 0.5), 0, 1);
+    Amount := EnsureRange(FArg(C[i], 2, 0.5), 0, 1);
+  end;
+end;
+
 function PzUpscale(var Img: Tpz_image; Scale: Integer; Cancel: PInteger;
   MaxMP: Double): Integer;
 var
@@ -494,7 +525,7 @@ end;
 procedure PzAIApplyChain(var Img: Tpz_image; const Filters, PhotoPath: string;
   Cancel: PInteger);
 var
-  A: Double;
+  A, LX, LY: Double;
   K: TPzAIKind;
   D: Tpz_image;
   R: TStringArray;
@@ -523,6 +554,16 @@ begin
   R := RemoveSteps(Filters);
   for i := 0 to High(R) do
     PzAIInpaint(Img, PzMaskPath(PhotoPath, StrToIntDef(R[i], 0)));
+  if LensBlurOf(Filters, LX, LY, A) then
+  begin
+    PzInit(D);
+    if pz_copy(@Img, @D) = 0 then
+    begin
+      if PzAIDepth(D) = 0 then
+        pz_lensblur(@Img, @D, LX, LY, A);
+      pz_free(@D);
+    end;
+  end;
 end;
 
 function PzMaskPath(const PhotoPath: string; K: Integer): string;
@@ -610,6 +651,45 @@ begin
   Result := pz_ai_inpaint(H, @Img, @M[0]);
   if Result <> 0 then
     TLastError := StrPas(pz_ai_error);
+end;
+
+function pz_ai_depth(h: Ppz_ai; img: Ppz_image; ow, oh: cint; out_: Ppz_image): cint;
+  cdecl; external;
+
+function PzAIDepth(var Img: Tpz_image): Integer;
+var
+  H: Ppz_ai;
+  Why: string;
+  D: Tpz_image;
+  f: Double;
+begin
+  TLastError := '';
+  if not PzAIReady(akDepth, Why) then
+  begin
+    TLastError := Why;
+    Exit(-1);
+  end;
+  H := THandles[akDepth];
+  if H = nil then
+  begin
+    if pz_ai_open(PAnsiChar(PzAIModelFile(akDepth)), PZ_AI_OPENCL, -1, 0, @H) <> 0 then
+    begin
+      TLastError := StrPas(pz_ai_error);
+      Exit(-1);
+    end;
+    THandles[akDepth] := H;
+  end;
+  { the model sees 518 px: a 1024 px map is plenty for the blur }
+  f := Min(1.0, 1024 / Max(Img.w, Img.h));
+  PzInit(D);
+  Result := pz_ai_depth(H, @Img, Max(1, Round(Img.w * f)), Max(1, Round(Img.h * f)), @D);
+  if Result <> 0 then
+  begin
+    TLastError := StrPas(pz_ai_error);
+    Exit;
+  end;
+  pz_free(@Img);
+  Img := D;
 end;
 
 { TPzSam }
@@ -860,6 +940,8 @@ begin
       FProgTag := J.Tag;
       if J.Kind = akRemove then
         rc := PzAIInpaint(J.Img, J.MaskFile)
+      else if J.Kind = akDepth then
+        rc := PzAIDepth(J.Img)
       else
         rc := PzAIRun(J.Kind, J.Img, @J.Cancel, @JobProgress);
       J.OK := rc = 0;

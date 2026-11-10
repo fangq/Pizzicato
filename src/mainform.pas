@@ -26,7 +26,7 @@ type
 
   TSliderKind = (skFill, skTilt, skTFill, skTHigh, skTShadow, skTTemp,
     skBright, skContrast,
-    skSharpen, skSat, skBoost, skSoft, skVignette, skDenoise, skDeblur);
+    skSharpen, skSat, skBoost, skSoft, skVignette, skDenoise, skDeblur, skLens);
 
   { TMainForm }
 
@@ -133,11 +133,14 @@ type
     FAIMsg, FBaseInfo: string;
     PnlDenoise: TPanel;
     PnlDeblur: TPanel;
+    PnlLens: TPanel;
+    LblLens: TLabel;
     ChkDenoiseHQ: TCheckBox;
     { Remove: SAM selection, then LaMa }
     PnlRemove: TPanel;
     LblRemove: TLabel;
     FRemoveMode: Boolean;
+    FLensMode: Boolean;  // the next click on the photo sets the lens blur's focus
     FSam: TPzSam;
     FRmPts: array of Single;
     FRmLab: array of Integer;
@@ -158,6 +161,11 @@ type
     procedure DeblurTileClick(Sender: TObject);
     procedure DeblurOffClick(Sender: TObject);
     procedure SetDeblur(AOn: Boolean; Amount: Double);
+    procedure LensTileClick(Sender: TObject);
+    procedure LensPickClick(Sender: TObject);
+    procedure LensOffClick(Sender: TObject);
+    procedure SetLensBlur(AOn: Boolean; X, Y, Amount: Double);
+    function ViewToCamera(NX, NY: Double; out BX, BY: Double): Boolean;
     procedure RemoveTileClick(Sender: TObject);
     procedure RemoveApplyClick(Sender: TObject);
     procedure RemoveCancelClick(Sender: TObject);
@@ -912,6 +920,9 @@ begin
   AddTile(P, 'AI Deblur', 'deblur',
     'Sharpen camera shake and motion blur with a neural network (GPU)',
     86, 156, @DeblurTileClick);
+  AddTile(P, 'AI Lens Blur', 'lensblur',
+    'Blur by depth, like a wide aperture: click where the photo should stay sharp',
+    168, 156, @LensTileClick);
 
   PnlCropOpts := TPanel.Create(Self);
   PnlCropOpts.Parent := TS;
@@ -987,6 +998,26 @@ begin
   AddSlider(PnlDeblur, 'AI Deblur strength', 0, 100, skDeblur, Y);
   with AddButton(PnlDeblur, 'Remove', 150, Y - 2, 94, @DeblurOffClick, 'cancel') do
     Hint := 'Take the AI deblur off';
+
+  PnlLens := TPanel.Create(Self);
+  PnlLens.Parent := TS;
+  PnlLens.Align := alTop;
+  PnlLens.Top := 1070;
+  PnlLens.Height := 116;
+  PnlLens.BevelOuter := bvNone;
+  PnlLens.ParentColor := True;
+  PnlLens.Visible := False;
+  LblLens := TLabel.Create(Self);
+  LblLens.Parent := PnlLens;
+  LblLens.SetBounds(8, 4, 236, 20);
+  LblLens.AutoSize := False;
+  LblLens.Font.Color := clPzHeader;
+  Y := 26;
+  AddSlider(PnlLens, 'AI Lens Blur amount', 0, 100, skLens, Y);
+  with AddButton(PnlLens, 'Pick focus', 8, Y - 2, 134, @LensPickClick, 'picker') do
+    Hint := 'Then click the photo where it should stay sharp';
+  with AddButton(PnlLens, 'Remove', 150, Y - 2, 94, @LensOffClick, 'cancel') do
+    Hint := 'Take the AI lens blur off';
 
   PnlStraighten := TPanel.Create(Self);
   PnlStraighten.Parent := TS;
@@ -1980,6 +2011,7 @@ var
   k: Integer;
   Ready: Boolean;
   A: TViewEntry;
+  LX, LY: Double;
 begin
   if Cur = nil then
     Exit;
@@ -2053,10 +2085,22 @@ begin
       DJob := AIGet(akRemove, DKey, Img, PzMaskPath(Cur.Path,
         StrToIntDef(RSteps[k], 0)));
       if DJob = nil then
+      begin
+        Ready := False;
         Break;
+      end;
       pz_free(@Img);
       pz_copy(@DJob.Img, @Img);
     end;
+    Pre := Copy(DKey, Length(AIKey(Cur, akRemove, A.Img.w, A.Img.h)) + 1, MaxInt);
+  end;
+  { AI lens blur: the depth map is the AI part (cached); the blur by depth
+    is quick enough to redo at each render }
+  if Ready and LensBlurOf(Cur.Filters, LX, LY, DAmt) then
+  begin
+    DJob := AIGet(akDepth, AIKey(Cur, akDepth, A.Img.w, A.Img.h) + Pre, Img);
+    if DJob <> nil then
+      pz_lensblur(@Img, @DJob.Img, LX, LY, DAmt);
   end;
   { back to screen size for the fitted view }
   if (A <> E) and ((Img.w <> E.Img.w) or (Img.h <> E.Img.h)) then
@@ -2326,6 +2370,113 @@ begin
   SetDeblur(False, 0);
 end;
 
+{ the lens blur step goes after the other AI steps (denoise, deblur,
+  removals), before the edits: it works on the uncropped camera image }
+procedure TMainForm.SetLensBlur(AOn: Boolean; X, Y, Amount: Double);
+var
+  C: TPzChain;
+  i, At: Integer;
+begin
+  if Cur = nil then
+    Exit;
+  Cur.Folder.EnsureIni;
+  C := ParseChain(Cur.Filters);
+  At := 0;
+  while (At < Length(C)) and ((C[At].Name = 'pzdenoise') or
+      (C[At].Name = 'pzdeblur') or (C[At].Name = 'pzremove')) do
+    Inc(At);
+  if (At < Length(C)) and (C[At].Name = 'pzlensblur') then
+  begin
+    for i := At to High(C) - 1 do
+      C[i] := C[i + 1];
+    SetLength(C, Length(C) - 1);
+  end;
+  if AOn then
+  begin
+    SetLength(C, Length(C) + 1);
+    for i := High(C) downto At + 1 do
+      C[i] := C[i - 1];
+    C[At] := MakeFilter('pzlensblur', [FmtF(X), FmtF(Y), FmtF(Amount)]);
+  end;
+  Cur.Filters := ChainToString(C);
+  EditsChanged(Cur);
+  LoadSlidersFromChain;
+end;
+
+procedure TMainForm.LensTileClick(Sender: TObject);
+var
+  Why: string;
+  X, Y, A: Double;
+begin
+  if Cur = nil then
+    Exit;
+  if not PzAIReady(akDepth, Why) and not GetModel('lensblur', 'AI Lens Blur', Why) then
+    Exit;
+  if not LensBlurOf(Cur.Filters, X, Y, A) then
+    SetLensBlur(True, 0.5, 0.5, 0.5)
+  else
+    LoadSlidersFromChain;
+  LensPickClick(nil);
+end;
+
+procedure TMainForm.LensPickClick(Sender: TObject);
+begin
+  if Cur = nil then
+    Exit;
+  FLensMode := True;
+  Viewer.Zoom100 := False;
+  Viewer.SetMode(vmPick);
+  LblLens.Caption := 'Click where it should stay sharp';
+  QueueRender;
+end;
+
+procedure TMainForm.LensOffClick(Sender: TObject);
+begin
+  FLensMode := False;
+  Viewer.SetMode(vmNormal);
+  SetLensBlur(False, 0, 0, 0);
+end;
+
+{ a click on the shown photo (0..1 of it) -> the upright camera image's frame
+  (0..1), undoing the quarter turns and the crops; False under a straighten }
+function TMainForm.ViewToCamera(NX, NY: Double; out BX, BY: Double): Boolean;
+var
+  C: TPzChain;
+  i: Integer;
+  L, T, R, B: Double;
+begin
+  case ((Cur.Rotate mod 4) + 4) mod 4 of
+    1: begin
+      BX := NY;
+      BY := 1 - NX;
+    end;
+    2: begin
+      BX := 1 - NX;
+      BY := 1 - NY;
+    end;
+    3: begin
+      BX := 1 - NY;
+      BY := NX;
+    end;
+    else
+    begin
+      BX := NX;
+      BY := NY;
+    end;
+  end;
+  C := ParseChain(Cur.Filters);
+  for i := High(C) downto 0 do
+    if C[i].Name = 'tilt' then
+      Exit(False)
+    else if (C[i].Name = 'crop64') and (Length(C[i].Args) > 0) and
+      Crop64Decode(C[i].Args[0], L, T, R, B) then
+    begin
+      BX := L + BX * (R - L);
+      BY := T + BY * (B - T);
+    end;
+  Result := True;
+end;
+
 procedure TMainForm.RemoveTileClick(Sender: TObject);
 var
   Why: string;
@@ -2523,7 +2674,7 @@ var
   L: TPzFilter;
   K: TSliderKind;
   Has: Boolean;
-  DA: Double;
+  DA, LX, LY: Double;
   DK: TPzAIKind;
 begin
   FUpdatingUI := True;
@@ -2577,6 +2728,21 @@ begin
       PnlDeblur.Visible := (Cur <> nil) and DeblurOf(Cur.Filters, DA);
       if PnlDeblur.Visible then
         Sliders[skDeblur].Position := Round(DA * 100);
+    end;
+    if PnlLens <> nil then
+    begin
+      PnlLens.Visible := (Cur <> nil) and LensBlurOf(Cur.Filters, LX, LY, DA);
+      if PnlLens.Visible then
+      begin
+        Sliders[skLens].Position := Round(DA * 100);
+        if not FLensMode then
+          LblLens.Caption := Format('Focus at %.0f%%, %.0f%%', [LX * 100, LY * 100]);
+      end
+      else if FLensMode then
+      begin
+        FLensMode := False;
+        Viewer.SetMode(vmNormal);
+      end;
     end;
     FUpdatingUI := False;
   end;
@@ -2700,6 +2866,7 @@ procedure TMainForm.SliderChange(Sender: TObject);
 var
   K: TSliderKind;
   Other: TSliderKind;
+  LX, LY, A: Double;
 begin
   if FUpdatingUI or (Cur = nil) then
     Exit;
@@ -2715,11 +2882,17 @@ begin
     SetDeblur(True, Sliders[skDeblur].Position / 100);
     Exit;
   end;
+  if K = skLens then
+  begin
+    if LensBlurOf(Cur.Filters, LX, LY, A) then
+      SetLensBlur(True, LX, LY, Sliders[skLens].Position / 100);
+    Exit;
+  end;
   { switching to a different filter kind: reset the other sliders so the UI
     shows what the new last step contains }
   FUpdatingUI := True;
   for Other := Low(TSliderKind) to High(TSliderKind) do
-    if (Other <> K) and not (Other in [skDenoise, skDeblur]) then
+    if (Other <> K) and not (Other in [skDenoise, skDeblur, skLens]) then
       case K of
         skTFill, skTHigh, skTShadow, skTTemp:
           if not (Other in [skTFill, skTHigh, skTShadow, skTTemp]) then
@@ -2817,6 +2990,7 @@ end;
 
 procedure TMainForm.ViewerPick(Sender: TObject; NX, NY: Double);
 var
+  U, V, A: Double;
   E: TViewEntry;
   Img: Tpz_image;
   C: TPzChain;
@@ -2828,6 +3002,21 @@ begin
   if FRemoveMode then
   begin
     RemovePick(NX, NY);
+    Exit;
+  end;
+  if FLensMode then
+  begin
+    FLensMode := False;
+    Viewer.SetMode(vmNormal);
+    if LensBlurOf(Cur.Filters, U, V, A) then
+    begin
+      if ViewToCamera(NX, NY, U, V) then
+        SetLensBlur(True, U, V, A)
+      else
+        MessageDlg('AI Lens Blur', 'The focus cannot be picked on a straightened ' +
+          'photo: undo the straighten, pick the focus, then straighten again.',
+          mtInformation, [mbOK], 0);
+    end;
     Exit;
   end;
   Viewer.SetMode(vmNormal);

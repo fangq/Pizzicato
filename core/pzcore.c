@@ -2528,6 +2528,337 @@ void pz_softfocus(pz_image* img, float amount) {
     pz_free(&bl);
 }
 
+/* ---------------- lens blur ----------------
+ *
+ * Each pixel's blur radius (its circle of confusion, coc) grows with its
+ * depth's distance from the focus depth, behind and in front. The photo is
+ * blurred at K radii r_k; a pixel then mixes the two levels around its own
+ * radius. Each level is a normalised disk blur of the linear-light colour in
+ * which only pixels at least about that blurred take part, so the sharp
+ * subject does not bleed into the blurred background as a halo. Bright
+ * pixels weigh more, so highlights open into bokeh discs. A level of radius
+ * r is computed on the photo shrunk by about r / 4, so even a 150 px blur of
+ * a 16 MP photo is quick. */
+
+typedef struct {
+    int w, h, s;   /* shrunk size and factor */
+    float r;       /* blur radius in photo pixels */
+    float* c;      /* w * h * 4: weighted r, g, b sums and the weight sum */
+} pz_lblevel;
+
+static float lb_lin[256];
+
+static void lb_level(pz_lblevel* L, const float* lin, const float* coc, int W, int H) {
+    const int s = L->s, lw = L->w, lh = L->h;
+    const float rk = L->r, half = 0.5f * rk;
+    float* box = (float*)calloc((size_t)lw * lh * 4, sizeof(float));
+    int y;
+
+    if (!box) {
+        return;
+    }
+
+    /* shrink: weighted sums over s x s blocks */
+    #pragma omp parallel for schedule(static) if (PZ_PAR((size_t)W * H))
+
+    for (y = 0; y < lh; y++) {
+        int x, yy, xx;
+
+        for (x = 0; x < lw; x++) {
+            float a[4] = {0, 0, 0, 0};
+
+            for (yy = y * s; yy < y * s + s && yy < H; yy++) {
+                for (xx = x * s; xx < x * s + s && xx < W; xx++) {
+                    size_t i = (size_t)yy * W + xx;
+                    float t = coc[i] / half, w, l;
+
+                    if (t <= 0.f) {
+                        continue;
+                    }
+
+                    w = t >= 1.f ? 1.f : t * t;
+                    l = 0.3f * lin[i * 3] + 0.59f * lin[i * 3 + 1] + 0.11f * lin[i * 3 + 2];
+
+                    /* only real highlights (about 85% of white and up) */
+                    if (l > 0.7f) {
+                        w *= 1.f + 20.f * (l - 0.7f);
+                    }
+
+                    a[0] += w * lin[i * 3];
+                    a[1] += w * lin[i * 3 + 1];
+                    a[2] += w * lin[i * 3 + 2];
+                    a[3] += w;
+                }
+            }
+
+            memcpy(box + ((size_t)y * lw + x) * 4, a, sizeof(a));
+        }
+    }
+
+    /* disk blur at radius rho = r / s: per row prefix sums, one chord per row */
+    {
+        float rho = rk / s;
+        int R = (int)ceilf(rho), dy;
+        int* hw = (int*)malloc(sizeof(int) * (2 * R + 1));
+        float* pre = (float*)malloc(sizeof(float) * (size_t)(lw + 1) * lh * 4);
+
+        if (!hw || !pre) {
+            free(hw);
+            free(pre);
+            free(box);
+            return;
+        }
+
+        for (dy = -R; dy <= R; dy++) {
+            float q = rho * rho - (float)(dy * dy);
+            hw[dy + R] = q < 0 ? -1 : (int)floorf(sqrtf(q) + 0.5f);
+        }
+
+        #pragma omp parallel for schedule(static) if (PZ_PAR((size_t)lw * lh * 8))
+
+        for (y = 0; y < lh; y++) {
+            float* p = pre + (size_t)y * (lw + 1) * 4;
+            int x, k;
+
+            for (k = 0; k < 4; k++) {
+                p[k] = 0;
+            }
+
+            for (x = 0; x < lw; x++) {
+                for (k = 0; k < 4; k++) {
+                    p[(x + 1) * 4 + k] = p[x * 4 + k] + box[((size_t)y * lw + x) * 4 + k];
+                }
+            }
+        }
+
+        #pragma omp parallel for schedule(static) if (PZ_PAR((size_t)lw * lh * 8))
+
+        for (y = 0; y < lh; y++) {
+            int x, k, d;
+
+            for (x = 0; x < lw; x++) {
+                float a[4] = {0, 0, 0, 0};
+
+                for (d = -R; d <= R; d++) {
+                    int yy = y + d, h = hw[d + R], x0, x1;
+                    const float* p;
+
+                    if (h < 0 || yy < 0 || yy >= lh) {
+                        continue;
+                    }
+
+                    x0 = x - h < 0 ? 0 : x - h;
+                    x1 = x + h + 1 > lw ? lw : x + h + 1;
+                    p = pre + (size_t)yy * (lw + 1) * 4;
+
+                    for (k = 0; k < 4; k++) {
+                        a[k] += p[x1 * 4 + k] - p[x0 * 4 + k];
+                    }
+                }
+
+                memcpy(L->c + ((size_t)y * lw + x) * 4, a, sizeof(a));
+            }
+        }
+
+        free(hw);
+        free(pre);
+    }
+
+    free(box);
+}
+
+/* a level's colour at photo pixel (x, y), bilinear; 0 when nothing there */
+static int lb_sample(const pz_lblevel* L, int x, int y, float* rgb) {
+    float fx = (x + 0.5f) / L->s - 0.5f, fy = (y + 0.5f) / L->s - 0.5f;
+    int x0, y0, x1, y1, k;
+    float ax, ay, a[4];
+
+    if (fx < 0) {
+        fx = 0;
+    }
+
+    if (fy < 0) {
+        fy = 0;
+    }
+
+    x0 = (int)fx;
+    y0 = (int)fy;
+    x1 = x0 + 1 < L->w ? x0 + 1 : x0;
+    y1 = y0 + 1 < L->h ? y0 + 1 : y0;
+    x0 = x0 < L->w ? x0 : L->w - 1;
+    y0 = y0 < L->h ? y0 : L->h - 1;
+    ax = fx - (int)fx;
+    ay = fy - (int)fy;
+
+    for (k = 0; k < 4; k++) {
+        float t = L->c[((size_t)y0 * L->w + x0) * 4 + k] * (1 - ax) + L->c[((size_t)y0 * L->w + x1) * 4 + k] * ax;
+        float b = L->c[((size_t)y1 * L->w + x0) * 4 + k] * (1 - ax) + L->c[((size_t)y1 * L->w + x1) * 4 + k] * ax;
+        a[k] = t * (1 - ay) + b * ay;
+    }
+
+    if (a[3] < 1e-4f) {
+        return 0;
+    }
+
+    for (k = 0; k < 3; k++) {
+        rgb[k] = a[k] / a[3];
+    }
+
+    return 1;
+}
+
+int pz_lensblur(pz_image* img, const pz_image* depth, float fx, float fy, float amount) {
+    const int W = img->w, H = img->h;
+    const size_t n = (size_t)W * H;
+    const float Rmax = amount * 0.03f * (W > H ? W : H);
+    pz_image D = {0, 0, NULL};
+    float* coc, *lin, df;
+    pz_lblevel lv[12];
+    int K, k, y, rc = -1;
+
+    memset(lv, 0, sizeof(lv));
+
+    if (!img->px || !depth || !depth->px || Rmax < 1.f) {
+        return 0;
+    }
+
+    for (k = 0; k < 256; k++) {
+        lb_lin[k] = powf(k / 255.f, 2.2f);
+    }
+
+    /* the focus depth: the median depth around the focus point */
+    {
+        int cx = (int)(fx * depth->w), cy = (int)(fy * depth->h);
+        int rr = (depth->w > depth->h ? depth->w : depth->h) / 100 + 1, hist[256] = {0}, cnt = 0, acc = 0;
+        int xx, yy;
+
+        for (yy = cy - rr; yy <= cy + rr; yy++) {
+            for (xx = cx - rr; xx <= cx + rr; xx++) {
+                if (xx >= 0 && yy >= 0 && xx < depth->w && yy < depth->h) {
+                    hist[depth->px[(size_t)yy * depth->w + xx] & 255]++;
+                    cnt++;
+                }
+            }
+        }
+
+        for (k = 0; k < 256 && acc * 2 < cnt; k++) {
+            acc += hist[k];
+        }
+
+        df = (k > 0 ? k - 1 : 0) / 255.f;
+    }
+
+    if (pz_resize(depth, W, H, &D) != 0) {
+        return -1;
+    }
+
+    coc = (float*)malloc(n * sizeof(float));
+    lin = (float*)malloc(n * 3 * sizeof(float));
+
+    if (!coc || !lin) {
+        goto done;
+    }
+
+    {
+        /* behind the focus the blur reaches Rmax at the farthest depth, in
+         * front at the nearest; a little depth noise stays sharp */
+        const float back = df > 0.05f ? df : 0.05f, front = 1 - df > 0.05f ? 1 - df : 0.05f;
+        ptrdiff_t i;
+
+        #pragma omp parallel for schedule(static) if (PZ_PAR(n))
+
+        for (i = 0; i < (ptrdiff_t)n; i++) {
+            uint32_t p = img->px[i];
+            float d = (D.px[i] & 255) / 255.f - df;
+            float c = d < 0 ? -d / back : d / front;
+
+            c = c * Rmax - 0.75f;
+            coc[i] = c < 0 ? 0 : c > Rmax ? Rmax : c;
+            lin[i * 3] = lb_lin[(p >> 16) & 255];
+            lin[i * 3 + 1] = lb_lin[(p >> 8) & 255];
+            lin[i * 3 + 2] = lb_lin[p & 255];
+        }
+    }
+
+    pz_free(&D);
+
+    /* levels about 3 px apart at screen size, at most 12 */
+    K = (int)ceilf(Rmax / 3.f);
+    K = K < 2 ? 2 : K > 12 ? 12 : K;
+
+    for (k = 0; k < K; k++) {
+        pz_lblevel* L = &lv[k];
+        L->r = Rmax * (k + 1) / K;
+        L->s = (int)(L->r / 4.f);
+        L->s = L->s < 1 ? 1 : L->s;
+
+        while ((size_t)((W + L->s - 1) / L->s) * ((H + L->s - 1) / L->s) > 4000000) {
+            L->s++;
+        }
+
+        L->w = (W + L->s - 1) / L->s;
+        L->h = (H + L->s - 1) / L->s;
+        L->c = (float*)malloc((size_t)L->w * L->h * 4 * sizeof(float));
+
+        if (!L->c) {
+            goto done;
+        }
+
+        lb_level(L, lin, coc, W, H);
+    }
+
+    #pragma omp parallel for schedule(dynamic, 16) if (PZ_PAR(n))
+
+    for (y = 0; y < H; y++) {
+        int x, j;
+
+        for (x = 0; x < W; x++) {
+            size_t i = (size_t)y * W + x;
+            float c = coc[i], a[3], b[3], t, o[3];
+            int lo;
+
+            if (c <= 0.f) {
+                continue;
+            }
+
+            /* between level lo (radius r_lo, or the photo itself) and lo + 1 */
+            lo = (int)(c / lv[0].r) - 1;
+            lo = lo >= K - 1 ? K - 2 : lo;
+            t = (c - (lo >= 0 ? lv[lo].r : 0.f)) / (lv[lo + 1].r - (lo >= 0 ? lv[lo].r : 0.f));
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+
+            if (lo < 0 || !lb_sample(&lv[lo], x, y, a)) {
+                memcpy(a, lin + i * 3, sizeof(a));
+            }
+
+            if (!lb_sample(&lv[lo + 1], x, y, b)) {
+                memcpy(b, a, sizeof(b));
+            }
+
+            for (j = 0; j < 3; j++) {
+                float v = a[j] + (b[j] - a[j]) * t;
+                v = v <= 0 ? 0 : powf(v, 1.f / 2.2f);
+                o[j] = v >= 1 ? 255.f : v * 255.f;
+            }
+
+            img->px[i] = (img->px[i] & 0xFF000000u) | ((uint32_t)lrintf(o[0]) << 16) |
+                         ((uint32_t)lrintf(o[1]) << 8) | (uint32_t)lrintf(o[2]);
+        }
+    }
+
+    rc = 0;
+done:
+
+    for (k = 0; k < 12; k++) {
+        free(lv[k].c);
+    }
+
+    pz_free(&D);
+    free(coc);
+    free(lin);
+    return rc;
+}
+
 void pz_vignette(pz_image* img, float amount) {
     if (amount <= 0) {
         return;
