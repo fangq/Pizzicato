@@ -132,6 +132,11 @@ type
     FAICache: TList;       // finished TPzAIJobs, newest last
     FAIDir: string;        // on-disk results, next to the thumbnail DB
     FAIMsg, FBaseInfo: string;
+    { the progress bar: some AI step of the shown photo is on the way;
+      FAIFrac (of FAIFracTag's job) is its share done, < 0 unknown }
+    FAIBusy: Boolean;
+    FAIFrac: Double;
+    FAIFracTag: Pointer;
     PnlDenoise: TPanel;
     PnlDeblur: TPanel;
     PnlLens: TPanel;
@@ -2083,6 +2088,7 @@ begin
     in, the photo shows without it and the later AI steps wait (their input
     is its output). Pre names the steps so far, for the later ones' keys. }
   FAIMsg := '';
+  FAIBusy := False;
   Ready := A.Level >= 2;
   Pre := '';
   if Ready and DenoiseOf(Cur.Filters, DAmt, DKind) then
@@ -2097,6 +2103,7 @@ begin
   if Ready and DeblurOf(Cur.Filters, DAmt) and (A.Level < 3) then
   begin
     FAIMsg := FAIMsg + '  ·  AI deblur: decoding the full resolution…';
+    FAIBusy := True;
     Ready := False;
   end;
   if Ready and DeblurOf(Cur.Filters, DAmt) then
@@ -2202,6 +2209,10 @@ end;
 procedure TMainForm.SetViewerInfo;
 begin
   Viewer.Info := FBaseInfo + FAIMsg;
+  if FAIBusy and (FAIFracTag = Pointer(Cur)) then
+    Viewer.SetBusy(True, FAIFrac)
+  else
+    Viewer.SetBusy(FAIBusy);
   Viewer.Invalidate;
 end;
 
@@ -2210,7 +2221,8 @@ end;
 { what an AI result is of: the file's version, the model and the input size }
 function TMainForm.AIKey(P: TPzPhoto; K: TPzAIKind; W, H: Integer): string;
 begin
-  Result := Format('%s|%d|%d|%s|%dx%d|%d', [P.Path, P.MTime, P.Size,
+  { v2: tiles that blow up are redone (older cached results may have them) }
+  Result := Format('%s|%d|%d|%s|%dx%d|%d|v2', [P.Path, P.MTime, P.Size,
     ExtractFileName(PzAIModelFile(K)), W, H, RawFlags]);
 end;
 
@@ -2248,6 +2260,7 @@ begin
     AIWorker.Submit(J);
   end;
   FAIMsg := FAIMsg + Format('  ·  %s…', [PZ_AI_NAMES[K]]);
+  FAIBusy := True;
 end;
 
 function TMainForm.AIFind(const Key: string): TPzAIJob;
@@ -2269,12 +2282,15 @@ begin
     if (J.Tag = Pointer(Cur)) and (J.Error <> '') then
     begin
       FAIMsg := '  ·  ' + PZ_AI_NAMES[J.Kind] + ' failed: ' + J.Error;
+      FAIBusy := False;
       SetViewerInfo;
     end;
     J.Free;
     Exit;
   end;
   FAICache.Add(J);
+  if J.Tag = FAIFracTag then
+    FAIFracTag := nil; // the next step starts from unknown
   { keep a few results; full-resolution ones are large }
   repeat
     nBig := 0;
@@ -2304,6 +2320,9 @@ begin
   if (ATag <> Pointer(Cur)) or (Total <= 0) then
     Exit;
   FAIMsg := Format('  ·  AI working %d%%', [Done * 100 div Total]);
+  FAIBusy := True;
+  FAIFrac := Done / Total;
+  FAIFracTag := ATag;
   SetViewerInfo;
 end;
 

@@ -148,6 +148,15 @@ type
     FTileCols, FTileRows, FTileCount: Integer;
     FTileClock: Int64;
     FTmrTiles: TTimer;
+    { a thin bar along the image's bottom edge while AI works: filled to
+      FProgress (0..1), or a sliding segment when the share done is unknown }
+    FBusy: Boolean;
+    FProgress: Double;   // < 0: unknown
+    FBusyPhase: Integer;
+    FTmrBusy: TTimer;
+    procedure BusyTimer(Sender: TObject);
+    function BarRect: TRect;
+    procedure InvalidateBar;
     function HasZoomImage: Boolean;
     function ZoomW: Integer;
     function ZoomH: Integer;
@@ -178,6 +187,8 @@ type
       ownership of Img's pixels }
     procedure SetZoomImage(var Img: Tpz_image; LW, LH: Integer);
     procedure ClearZoomImage;
+    { the AI progress bar: Busy off hides it; Done < 0 slides }
+    procedure SetBusy(ABusy: Boolean; Done: Double = -1);
     procedure SetPlaceholder(B: TBitmap);
     procedure SetMode(M: TPzViewMode);
     function CropRectNorm(out L, T, R, B: Double): Boolean;
@@ -1163,6 +1174,11 @@ begin
   FTmrTiles.Enabled := False;
   FTmrTiles.Interval := 10;
   FTmrTiles.OnTimer := @TilesTimer;
+  FTmrBusy := TTimer.Create(Self);
+  FTmrBusy.Enabled := False;
+  FTmrBusy.Interval := 60;
+  FTmrBusy.OnTimer := @BusyTimer;
+  FProgress := -1;
 end;
 
 destructor TPzViewer.Destroy;
@@ -1472,6 +1488,53 @@ begin
     0, FBmp.Height);
 end;
 
+function TPzViewer.BarRect: TRect;
+begin
+  if (FBmp = nil) and not HasZoomImage then
+    Result := Rect(0, ClientHeight - 3, ClientWidth, ClientHeight)
+  else
+  begin
+    Result := ImageRect;
+    if Result.Left < 0 then
+      Result.Left := 0;
+    if Result.Right > ClientWidth then
+      Result.Right := ClientWidth;
+    if Result.Bottom > ClientHeight then
+      Result.Bottom := ClientHeight;
+    Result.Top := Result.Bottom - 3;
+  end;
+end;
+
+{ only the strip is redrawn: over a remote display a whole repaint is slow }
+procedure TPzViewer.InvalidateBar;
+var
+  R: TRect;
+begin
+  if not HandleAllocated then
+    Exit;
+  R := BarRect;
+  InvalidateRect(Handle, @R, False);
+end;
+
+procedure TPzViewer.SetBusy(ABusy: Boolean; Done: Double);
+begin
+  if not ABusy then
+    Done := -1;
+  if (ABusy = FBusy) and (Abs(Done - FProgress) < 0.002) then
+    Exit;
+  if ABusy or FBusy then
+    InvalidateBar;
+  FBusy := ABusy;
+  FProgress := Min(1.0, Done);
+  FTmrBusy.Enabled := FBusy and (FProgress < 0);
+end;
+
+procedure TPzViewer.BusyTimer(Sender: TObject);
+begin
+  FBusyPhase := (FBusyPhase + 1) mod 40;
+  InvalidateBar;
+end;
+
 procedure TPzViewer.Paint;
 var
   C: TCanvas;
@@ -1545,6 +1608,26 @@ begin
       C.Pen.Style := psSolid;
       C.Brush.Style := bsSolid;
     end;
+  end;
+  if FBusy then
+  begin
+    CR := BarRect;
+    C.Brush.Style := bsSolid;
+    C.Brush.Color := TColor($303030);
+    C.FillRect(CR);
+    C.Brush.Color := TColor($E8A040);
+    if FProgress >= 0 then
+      CR.Right := CR.Left + Round((CR.Right - CR.Left) * FProgress)
+    else
+    begin
+      { a quarter-wide segment sliding across, entering and leaving }
+      gi := CR.Right - CR.Left;
+      tx := CR.Left - gi div 4 + (gi + gi div 4) * FBusyPhase div 40;
+      CR.Left := Max(CR.Left, tx);
+      CR.Right := Min(CR.Right, tx + gi div 4);
+    end;
+    if CR.Right > CR.Left then
+      C.FillRect(CR);
   end;
   if FInfo <> '' then
   begin

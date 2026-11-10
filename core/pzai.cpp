@@ -164,6 +164,14 @@ static bool make_session(pz_ai* h, const char* model, int device, int tile, int 
 
     h->bcfg.precision = gpu ? MNN::BackendConfig::Precision_Low :
                         MNN::BackendConfig::Precision_Normal;
+    /* PZ_AI_PRECISION=high: fp32 on the GPU too, for testing */
+    const char* pr = getenv("PZ_AI_PRECISION");
+
+    if (pr && !strcmp(pr, "high")) {
+        h->bcfg.precision = MNN::BackendConfig::Precision_High;
+    } else if (pr && !strcmp(pr, "normal")) {
+        h->bcfg.precision = MNN::BackendConfig::Precision_Normal;
+    }
     h->bcfg.memory = MNN::BackendConfig::Memory_Normal;
     h->bcfg.power = MNN::BackendConfig::Power_High;
     /* PZ_AI_GPU=n picks the n-th OpenCL GPU (a machine may have several) */
@@ -181,7 +189,7 @@ static bool make_session(pz_ai* h, const char* model, int device, int tile, int 
     const char* bname = device == PZ_AI_OPENCL ? "opencl" : device == PZ_AI_VULKAN ? "vulkan" : "cpu";
 
     if (gpu) {
-        std::string cf = cache_file(model, bname);
+        std::string cf = cache_file(model, (std::string(bname) + (h->bcfg.precision == MNN::BackendConfig::Precision_Low ? "" : h->bcfg.precision == MNN::BackendConfig::Precision_High ? "-fp32" : "-normal")).c_str());
 
         if (!cf.empty()) {
             h->net->setCacheFile(cf.c_str());
@@ -446,6 +454,55 @@ static inline float ramp(int d, int len, int ov, bool lo_edge, bool hi_edge) {
     return w;
 }
 
+/* has a same-size model's output run away from its input? Denoising and
+ * deblurring move pixels about a local mean that stays put: the change
+ * averaged over any 8 x 8 block is a percent or two. A blown tile has
+ * blobs of colour that shift whole blocks by tens of percent. in and out
+ * are planar RGB tiles of T x T */
+static bool blown(const float* in, const float* out, int T) {
+    const size_t plane = (size_t)T * T;
+    size_t wild = 0;
+
+    for (size_t k = 0; k < 3 * plane; k++) {
+        wild += out[k] < -0.25f || out[k] > 1.25f;
+    }
+
+    if (wild > plane / 100) {
+        return true;
+    }
+
+    for (int c = 0; c < 3; c++) {
+        for (int by = 0; by + 8 <= T; by += 8) {
+            for (int bx = 0; bx + 8 <= T; bx += 8) {
+                float d = 0;
+
+                for (int y = by; y < by + 8; y++) {
+                    for (int x = bx; x < bx + 8; x++) {
+                        size_t k = c * plane + (size_t)y * T + x;
+                        d += out[k] - in[k];
+                    }
+                }
+
+                if (fabsf(d) > 0.08f * 64) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+/* a fixed faint noise, about rms/255, from a hash of the index */
+static inline float dither(uint32_t k, float rms) {
+    k ^= k >> 16;
+    k *= 0x7feb352dU;
+    k ^= k >> 15;
+    k *= 0x846ca68bU;
+    k ^= k >> 16;
+    return ((k & 0xFFFF) / 65535.f - 0.5f) * (3.4641f * rms / 255.f);
+}
+
 extern "C" int pz_ai_run_tiled(pz_ai* h, const pz_image* in, pz_image* out, int overlap,
                                int rx, int ry, int rw, int rh,
                                pz_ai_progress cb, void* user) {
@@ -576,6 +633,37 @@ extern "C" int pz_ai_run_tiled(pz_ai* h, const pz_image* in, pz_image* out, int 
 
             if (forward(h) != 0) {
                 return -1;
+            }
+
+            /* a restoration model can blow up on input unlike what it was
+             * trained on: NAFNet-SIDD turns a clean, dark ISO 100 patch into
+             * colour noise of +-100. Such a tile is run again over a faint
+             * fixed dither, which keeps it in range, else left as it was */
+            if (s == 1 && blown(tin, h->hout->host<float>(), T)) {
+                std::vector<float> keep(tin, tin + 3 * plane);
+                bool ok = false;
+
+                for (float rms = 3.f; rms < 10.f && !ok; rms *= 2) {
+                    for (size_t k = 0; k < 3 * plane; k++) {
+                        tin[k] = keep[k] + dither((uint32_t)k, rms);
+                    }
+
+                    if (forward(h) != 0) {
+                        return -1;
+                    }
+
+                    ok = !blown(keep.data(), h->hout->host<float>(), T);
+                }
+
+                if (!ok) {
+                    memcpy(h->hout->host<float>(), keep.data(), 3 * plane * sizeof(float));
+                }
+
+                if (getenv("PZ_AI_DEBUG")) {
+                    fprintf(stderr, "  tile %d,%d blew up: %s\n", tx, ty, ok ? "redone over a dither" : "left as it was");
+                }
+
+                memcpy(tin, keep.data(), 3 * plane * sizeof(float));
             }
 
             const float* to = h->hout->host<float>();
