@@ -2676,11 +2676,15 @@ var
   Has: Boolean;
   DA, LX, LY: Double;
   DK: TPzAIKind;
+  T: array[TSliderKind] of Integer;
 begin
   FUpdatingUI := True;
+  { the new positions first; only the sliders that move are set at the end
+    (setting one while it is being dragged makes GTK report it again, and
+    the drag would rewrite the same edit forever) }
+  for K := Low(TSliderKind) to High(TSliderKind) do
+    T[K] := 0;
   try
-    for K := Low(TSliderKind) to High(TSliderKind) do
-      Sliders[K].Position := 0;
     if Cur = nil then
       Exit;
     C := ParseChain(Cur.Filters);
@@ -2690,27 +2694,27 @@ begin
     L := C[High(C)];
     { like Picasa, sliders reflect the most recent filter of their kind
       only when it is the last step of the chain }
-    if L.Name = 'fill' then Sliders[skFill].Position := Round(FArg(L, 0) * 100)
-    else if L.Name = 'tilt' then Sliders[skTilt].Position := Round(FArg(L, 0) * 100)
+    if L.Name = 'fill' then T[skFill] := Round(FArg(L, 0) * 100)
+    else if L.Name = 'tilt' then T[skTilt] := Round(FArg(L, 0) * 100)
     else if L.Name = 'finetune2' then
     begin
-      Sliders[skTFill].Position := Round(FArg(L, 0) * 100);
-      Sliders[skTHigh].Position := Round(FArg(L, 1) * 100);
-      Sliders[skTShadow].Position := Round(FArg(L, 2) * 100);
-      Sliders[skTTemp].Position := Round(FArg(L, 4) * 100);
+      T[skTFill] := Round(FArg(L, 0) * 100);
+      T[skTHigh] := Round(FArg(L, 1) * 100);
+      T[skTShadow] := Round(FArg(L, 2) * 100);
+      T[skTTemp] := Round(FArg(L, 4) * 100);
     end
     else if L.Name = 'pzbc' then
     begin
-      Sliders[skBright].Position := Round(FArg(L, 0) * 100);
-      Sliders[skContrast].Position := Round(FArg(L, 1) * 100);
+      T[skBright] := Round(FArg(L, 0) * 100);
+      T[skContrast] := Round(FArg(L, 1) * 100);
     end
-    else if L.Name = 'unsharp2' then Sliders[skSharpen].Position :=
+    else if L.Name = 'unsharp2' then T[skSharpen] :=
         Round(FArg(L, 0) * 100)
-    else if L.Name = 'sat' then Sliders[skSat].Position := Round(FArg(L, 0) * 100)
-    else if L.Name = 'Boost' then Sliders[skBoost].Position :=
+    else if L.Name = 'sat' then T[skSat] := Round(FArg(L, 0) * 100)
+    else if L.Name = 'Boost' then T[skBoost] :=
         Round(FArg(L, 0) / 12 * 100)
-    else if L.Name = 'pzsoft' then Sliders[skSoft].Position := Round(FArg(L, 0) * 100)
-    else if L.Name = 'pzvignette' then Sliders[skVignette].Position :=
+    else if L.Name = 'pzsoft' then T[skSoft] := Round(FArg(L, 0) * 100)
+    else if L.Name = 'pzvignette' then T[skVignette] :=
         Round(FArg(L, 0) * 100);
   finally
     { the denoise step is first in the chain, not last }
@@ -2719,7 +2723,7 @@ begin
       PnlDenoise.Visible := (Cur <> nil) and DenoiseOf(Cur.Filters, DA, DK);
       if PnlDenoise.Visible then
       begin
-        Sliders[skDenoise].Position := Round(DA * 100);
+        T[skDenoise] := Round(DA * 100);
         ChkDenoiseHQ.Checked := DK = akDenoiseHQ;
       end;
     end;
@@ -2727,14 +2731,14 @@ begin
     begin
       PnlDeblur.Visible := (Cur <> nil) and DeblurOf(Cur.Filters, DA);
       if PnlDeblur.Visible then
-        Sliders[skDeblur].Position := Round(DA * 100);
+        T[skDeblur] := Round(DA * 100);
     end;
     if PnlLens <> nil then
     begin
       PnlLens.Visible := (Cur <> nil) and LensBlurOf(Cur.Filters, LX, LY, DA);
       if PnlLens.Visible then
       begin
-        Sliders[skLens].Position := Round(DA * 100);
+        T[skLens] := Round(DA * 100);
         if not FLensMode then
           LblLens.Caption := Format('Focus at %.0f%%, %.0f%%', [LX * 100, LY * 100]);
       end
@@ -2744,6 +2748,9 @@ begin
         Viewer.SetMode(vmNormal);
       end;
     end;
+    for K := Low(TSliderKind) to High(TSliderKind) do
+      if Sliders[K].Position <> T[K] then
+        Sliders[K].Position := T[K];
     FUpdatingUI := False;
   end;
 end;
@@ -2867,10 +2874,22 @@ var
   K: TSliderKind;
   Other: TSliderKind;
   LX, LY, A: Double;
+  DK: TPzAIKind;
 begin
   if FUpdatingUI or (Cur = nil) then
     Exit;
   K := TSliderKind(TTrackBar(Sender).Tag);
+  { the AI sliders: nothing to do when the step already has this value }
+  case K of
+    skDenoise: if DenoiseOf(Cur.Filters, A, DK) and
+        (Round(A * 100) = Sliders[K].Position) then
+        Exit;
+    skDeblur: if DeblurOf(Cur.Filters, A) and (Round(A * 100) = Sliders[K].Position) then
+        Exit;
+    skLens: if LensBlurOf(Cur.Filters, LX, LY, A) and
+        (Round(A * 100) = Sliders[K].Position) then
+        Exit;
+  end;
   if K = skDenoise then
   begin
     { the strength is a blend: no new step, and no recomputation }
