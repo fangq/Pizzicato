@@ -2538,30 +2538,23 @@ void pz_softfocus(pz_image* img, float amount) {
  * subject does not bleed into the blurred background as a halo. Bright
  * pixels weigh more, so highlights open into bokeh discs. A level of radius
  * r is computed on the photo shrunk by about r / 4, so even a 150 px blur of
- * a 16 MP photo is quick.
- *
- * What is in front of the focus is blurred over what is behind it, as a
- * lens does: a second set of levels gathers only the front pixels, and is
- * laid over the result by how much of each pixel's disk they cover, so a
- * blurred near object has a soft silhouette that spreads past its outline
- * (and hides the thin sharp seam where its depth passes the focus depth on
- * the way to the background). The coc map is also feathered by a few
- * pixels, so the subject's outline fades into the blur instead of stepping
- * along the depth map's pixels. */
+ * a 16 MP photo is quick. The coc map is feathered over a pixel or so (at
+ * screen size), so the sharp outline does not step along the depth map's
+ * pixels, nor leave a thin sharp seam where a near object's depth passes the
+ * focus depth on its way to the background. */
 
 typedef struct {
     int w, h, s;   /* shrunk size and factor */
-    int ch;        /* 4: weighted r, g, b and weight; 6: + plain weight, pixel count */
     float r;       /* blur radius in photo pixels */
-    float* c;      /* w * h * ch */
+    float* c;      /* w * h * 4: weighted r, g, b sums and the weight sum */
 } pz_lblevel;
 
 static float lb_lin[256];
 
 static void lb_level(pz_lblevel* L, const float* lin, const float* coc, int W, int H) {
-    const int s = L->s, lw = L->w, lh = L->h, ch = L->ch;
+    const int s = L->s, lw = L->w, lh = L->h;
     const float rk = L->r, half = 0.5f * rk;
-    float* box = (float*)calloc((size_t)lw * lh * ch, sizeof(float));
+    float* box = (float*)calloc((size_t)lw * lh * 4, sizeof(float));
     int y;
 
     if (!box) {
@@ -2575,20 +2568,18 @@ static void lb_level(pz_lblevel* L, const float* lin, const float* coc, int W, i
         int x, yy, xx;
 
         for (x = 0; x < lw; x++) {
-            float a[6] = {0, 0, 0, 0, 0, 0};
+            float a[4] = {0, 0, 0, 0};
 
             for (yy = y * s; yy < y * s + s && yy < H; yy++) {
                 for (xx = x * s; xx < x * s + s && xx < W; xx++) {
                     size_t i = (size_t)yy * W + xx;
-                    float t = coc[i] / half, w, w0, l;
-
-                    a[5] += 1.f;
+                    float t = coc[i] / half, w, l;
 
                     if (t <= 0.f) {
                         continue;
                     }
 
-                    w = w0 = t >= 1.f ? 1.f : t * t;
+                    w = t >= 1.f ? 1.f : t * t;
                     l = 0.3f * lin[i * 3] + 0.59f * lin[i * 3 + 1] + 0.11f * lin[i * 3 + 2];
 
                     /* only real highlights (about 85% of white and up) */
@@ -2600,11 +2591,10 @@ static void lb_level(pz_lblevel* L, const float* lin, const float* coc, int W, i
                     a[1] += w * lin[i * 3 + 1];
                     a[2] += w * lin[i * 3 + 2];
                     a[3] += w;
-                    a[4] += w0;
                 }
             }
 
-            memcpy(box + ((size_t)y * lw + x) * ch, a, sizeof(float) * ch);
+            memcpy(box + ((size_t)y * lw + x) * 4, a, sizeof(a));
         }
     }
 
@@ -2613,7 +2603,7 @@ static void lb_level(pz_lblevel* L, const float* lin, const float* coc, int W, i
         float rho = rk / s;
         int R = (int)ceilf(rho), dy;
         int* hw = (int*)malloc(sizeof(int) * (2 * R + 1));
-        float* pre = (float*)malloc(sizeof(float) * (size_t)(lw + 1) * lh * ch);
+        float* pre = (float*)malloc(sizeof(float) * (size_t)(lw + 1) * lh * 4);
 
         if (!hw || !pre) {
             free(hw);
@@ -2630,16 +2620,16 @@ static void lb_level(pz_lblevel* L, const float* lin, const float* coc, int W, i
         #pragma omp parallel for schedule(static) if (PZ_PAR((size_t)lw * lh * 8))
 
         for (y = 0; y < lh; y++) {
-            float* p = pre + (size_t)y * (lw + 1) * ch;
+            float* p = pre + (size_t)y * (lw + 1) * 4;
             int x, k;
 
-            for (k = 0; k < ch; k++) {
+            for (k = 0; k < 4; k++) {
                 p[k] = 0;
             }
 
             for (x = 0; x < lw; x++) {
-                for (k = 0; k < ch; k++) {
-                    p[(x + 1) * ch + k] = p[x * ch + k] + box[((size_t)y * lw + x) * ch + k];
+                for (k = 0; k < 4; k++) {
+                    p[(x + 1) * 4 + k] = p[x * 4 + k] + box[((size_t)y * lw + x) * 4 + k];
                 }
             }
         }
@@ -2650,7 +2640,7 @@ static void lb_level(pz_lblevel* L, const float* lin, const float* coc, int W, i
             int x, k, d;
 
             for (x = 0; x < lw; x++) {
-                float a[6] = {0, 0, 0, 0, 0, 0};
+                float a[4] = {0, 0, 0, 0};
 
                 for (d = -R; d <= R; d++) {
                     int yy = y + d, h = hw[d + R], x0, x1;
@@ -2662,14 +2652,14 @@ static void lb_level(pz_lblevel* L, const float* lin, const float* coc, int W, i
 
                     x0 = x - h < 0 ? 0 : x - h;
                     x1 = x + h + 1 > lw ? lw : x + h + 1;
-                    p = pre + (size_t)yy * (lw + 1) * ch;
+                    p = pre + (size_t)yy * (lw + 1) * 4;
 
-                    for (k = 0; k < ch; k++) {
-                        a[k] += p[x1 * ch + k] - p[x0 * ch + k];
+                    for (k = 0; k < 4; k++) {
+                        a[k] += p[x1 * 4 + k] - p[x0 * 4 + k];
                     }
                 }
 
-                memcpy(L->c + ((size_t)y * lw + x) * ch, a, sizeof(float) * ch);
+                memcpy(L->c + ((size_t)y * lw + x) * 4, a, sizeof(a));
             }
         }
 
@@ -2680,13 +2670,11 @@ static void lb_level(pz_lblevel* L, const float* lin, const float* coc, int W, i
     free(box);
 }
 
-/* a level's colour at photo pixel (x, y), bilinear; 0 when nothing there.
- * cover, when given, gets the share of the disk the taking-part pixels fill */
-static int lb_sample(const pz_lblevel* L, int x, int y, float* rgb, float* cover) {
+/* a level's colour at photo pixel (x, y), bilinear; 0 when nothing there */
+static int lb_sample(const pz_lblevel* L, int x, int y, float* rgb) {
     float fx = (x + 0.5f) / L->s - 0.5f, fy = (y + 0.5f) / L->s - 0.5f;
     int x0, y0, x1, y1, k;
-    const int ch = L->ch;
-    float ax, ay, a[6];
+    float ax, ay, a[4];
 
     if (fx < 0) {
         fx = 0;
@@ -2705,14 +2693,10 @@ static int lb_sample(const pz_lblevel* L, int x, int y, float* rgb, float* cover
     ax = fx - (int)fx;
     ay = fy - (int)fy;
 
-    for (k = 0; k < ch; k++) {
-        float t = L->c[((size_t)y0 * L->w + x0) * ch + k] * (1 - ax) + L->c[((size_t)y0 * L->w + x1) * ch + k] * ax;
-        float b = L->c[((size_t)y1 * L->w + x0) * ch + k] * (1 - ax) + L->c[((size_t)y1 * L->w + x1) * ch + k] * ax;
+    for (k = 0; k < 4; k++) {
+        float t = L->c[((size_t)y0 * L->w + x0) * 4 + k] * (1 - ax) + L->c[((size_t)y0 * L->w + x1) * 4 + k] * ax;
+        float b = L->c[((size_t)y1 * L->w + x0) * 4 + k] * (1 - ax) + L->c[((size_t)y1 * L->w + x1) * 4 + k] * ax;
         a[k] = t * (1 - ay) + b * ay;
-    }
-
-    if (cover) {
-        *cover = ch > 5 && a[5] > 0 ? a[4] / a[5] : 0.f;
     }
 
     if (a[3] < 1e-4f) {
@@ -2790,118 +2774,16 @@ static void lb_box(float* m, int w, int h, int r) {
     free(t);
 }
 
-/* m (w x h) in place: the largest value within r, along rows then columns */
-static void lb_max(float* m, int w, int h, int r) {
-    float* t = (float*)malloc(sizeof(float) * (size_t)w * h);
-    int y, x;
-
-    if (!t || r < 1) {
-        free(t);
-        return;
-    }
-
-    for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
-            float v = 0;
-            int k;
-
-            for (k = x - r < 0 ? 0 : x - r; k <= x + r && k < w; k++) {
-                v = m[(size_t)y * w + k] > v ? m[(size_t)y * w + k] : v;
-            }
-
-            t[(size_t)y * w + x] = v;
-        }
-    }
-
-    for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
-            float v = 0;
-            int k;
-
-            for (k = y - r < 0 ? 0 : y - r; k <= y + r && k < h; k++) {
-                v = t[(size_t)k * w + x] > v ? t[(size_t)k * w + x] : v;
-            }
-
-            m[(size_t)y * w + x] = v;
-        }
-    }
-
-    free(t);
-}
-
-/* the map m (shrunk by s) at photo pixel (x, y), bilinear */
-static float lb_at(const float* m, int w, int h, int s, int x, int y) {
-    float fx = (x + 0.5f) / s - 0.5f, fy = (y + 0.5f) / s - 0.5f, ax, ay;
-    int x0, y0, x1, y1;
-
-    fx = fx < 0 ? 0 : fx;
-    fy = fy < 0 ? 0 : fy;
-    x0 = (int)fx;
-    y0 = (int)fy;
-    ax = fx - x0;
-    ay = fy - y0;
-    x0 = x0 < w ? x0 : w - 1;
-    y0 = y0 < h ? y0 : h - 1;
-    x1 = x0 + 1 < w ? x0 + 1 : x0;
-    y1 = y0 + 1 < h ? y0 + 1 : y0;
-    return (m[(size_t)y0 * w + x0] * (1 - ax) + m[(size_t)y0 * w + x1] * ax) * (1 - ay) +
-           (m[(size_t)y1 * w + x0] * (1 - ax) + m[(size_t)y1 * w + x1] * ax) * ay;
-}
-
-/* the colour at pixel i, x, y from the levels around radius c: the photo
- * itself below the first; cover gets the front levels' coverage */
-static int lb_mix(pz_lblevel* lv, int K, float c, int x, int y, const float* own, float* rgb, float* cover) {
-    float a[3], b[3], t, ca = 0, cb = 0;
-    int lo, j, ok;
-
-    lo = (int)(c / lv[0].r) - 1;
-    lo = lo >= K - 1 ? K - 2 : lo;
-    t = (c - (lo >= 0 ? lv[lo].r : 0.f)) / (lv[lo + 1].r - (lo >= 0 ? lv[lo].r : 0.f));
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-
-    ok = lo >= 0 && lb_sample(&lv[lo], x, y, a, cover ? &ca : NULL);
-
-    if (!ok) {
-        if (!own) {
-            /* the front layer has no photo to fall back on: fade in from none */
-            ca = 0;
-        } else {
-            memcpy(a, own, sizeof(a));
-        }
-    }
-
-    if (!lb_sample(&lv[lo + 1], x, y, b, cover ? &cb : NULL)) {
-        if (!ok && !own) {
-            return 0;
-        }
-
-        memcpy(b, a, sizeof(b));
-    } else if (!ok && !own) {
-        memcpy(a, b, sizeof(a));
-    }
-
-    for (j = 0; j < 3; j++) {
-        rgb[j] = a[j] + (b[j] - a[j]) * t;
-    }
-
-    if (cover) {
-        *cover = ca + (cb - ca) * t;
-    }
-
-    return 1;
-}
-
 int pz_lensblur(pz_image* img, const pz_image* depth, float fx, float fy, float amount) {
     const int W = img->w, H = img->h;
     const size_t n = (size_t)W * H;
     const float Rmax = amount * 0.03f * (W > H ? W : H);
     pz_image D = {0, 0, NULL};
-    float* coc, *cf = NULL, *lin, *spread = NULL, df;
-    pz_lblevel lv[12], fv[12];
-    int K, k, y, rc = -1, front = 0, sp = 1, sw = 0, sh = 0;
+    float* coc, *lin, df;
+    pz_lblevel lv[12];
+    int K, k, y, rc = -1;
 
     memset(lv, 0, sizeof(lv));
-    memset(fv, 0, sizeof(fv));
 
     if (!img->px || !depth || !depth->px || Rmax < 1.f) {
         return 0;
@@ -2938,18 +2820,16 @@ int pz_lensblur(pz_image* img, const pz_image* depth, float fx, float fy, float 
     }
 
     coc = (float*)malloc(n * sizeof(float));
-    cf = (float*)malloc(n * sizeof(float));
     lin = (float*)malloc(n * 3 * sizeof(float));
 
-    if (!coc || !cf || !lin) {
+    if (!coc || !lin) {
         goto done;
     }
 
     {
         /* behind the focus the blur reaches Rmax at the farthest depth, in
-         * front at the nearest; a little depth noise stays sharp. The depth
-         * map is inverse depth: larger is nearer */
-        const float back = df > 0.05f ? df : 0.05f, frontd = 1 - df > 0.05f ? 1 - df : 0.05f;
+         * front at the nearest; a little depth noise stays sharp */
+        const float back = df > 0.05f ? df : 0.05f, front = 1 - df > 0.05f ? 1 - df : 0.05f;
         ptrdiff_t i;
 
         #pragma omp parallel for schedule(static) if (PZ_PAR(n))
@@ -2957,61 +2837,25 @@ int pz_lensblur(pz_image* img, const pz_image* depth, float fx, float fy, float 
         for (i = 0; i < (ptrdiff_t)n; i++) {
             uint32_t p = img->px[i];
             float d = (D.px[i] & 255) / 255.f - df;
-            float c = d < 0 ? -d / back : d / frontd;
+            float c = d < 0 ? -d / back : d / front;
 
             c = c * Rmax - 0.75f;
-            c = c < 0 ? 0 : c > Rmax ? Rmax : c;
-            coc[i] = c;
-            cf[i] = d > 0 ? c : 0;
+            coc[i] = c < 0 ? 0 : c > Rmax ? Rmax : c;
             lin[i * 3] = lb_lin[(p >> 16) & 255];
             lin[i * 3 + 1] = lb_lin[(p >> 8) & 255];
             lin[i * 3 + 2] = lb_lin[p & 255];
-        }
-
-        for (i = 0; i < (ptrdiff_t)n && !front; i++) {
-            front = cf[i] > 1.f;
         }
     }
 
     pz_free(&D);
 
-    /* feather: the outline of the sharp part fades over a few pixels */
+    /* feather: about 1 px at screen size, scaled with the photo */
     {
-        int fr = (int)lrintf((W > H ? W : H) / 1000.f);
+        int fr = (int)lrintf((W > H ? W : H) / 1600.f);
 
         fr = fr < 1 ? 1 : fr;
         lb_box(coc, W, H, fr);
         lb_box(coc, W, H, fr);
-    }
-
-    /* how far the front blur reaches: its coc grown by half the largest
-     * radius and smoothed over the other half, on a shrunk map */
-    if (front) {
-        int rd;
-
-        sp = (int)(Rmax / 8.f);
-        sp = sp < 1 ? 1 : sp;
-        sw = (W + sp - 1) / sp;
-        sh = (H + sp - 1) / sp;
-        spread = (float*)calloc((size_t)sw * sh, sizeof(float));
-
-        if (!spread) {
-            goto done;
-        }
-
-        for (y = 0; y < H; y++) {
-            int x;
-
-            for (x = 0; x < W; x++) {
-                float* q = spread + (size_t)(y / sp) * sw + x / sp;
-                *q = cf[(size_t)y * W + x] > *q ? cf[(size_t)y * W + x] : *q;
-            }
-        }
-
-        rd = (int)ceilf(0.5f * Rmax / sp);
-        lb_max(spread, sw, sh, rd);
-        lb_box(spread, sw, sh, (rd + 1) / 2);
-        lb_box(spread, sw, sh, (rd + 1) / 2);
     }
 
     /* levels about 3 px apart at screen size, at most 12 */
@@ -3030,26 +2874,13 @@ int pz_lensblur(pz_image* img, const pz_image* depth, float fx, float fy, float 
 
         L->w = (W + L->s - 1) / L->s;
         L->h = (H + L->s - 1) / L->s;
-        L->ch = 4;
-        L->c = (float*)malloc((size_t)L->w * L->h * L->ch * sizeof(float));
+        L->c = (float*)malloc((size_t)L->w * L->h * 4 * sizeof(float));
 
         if (!L->c) {
             goto done;
         }
 
         lb_level(L, lin, coc, W, H);
-
-        if (front) {
-            fv[k] = *L;
-            fv[k].ch = 6;
-            fv[k].c = (float*)malloc((size_t)L->w * L->h * 6 * sizeof(float));
-
-            if (!fv[k].c) {
-                goto done;
-            }
-
-            lb_level(&fv[k], lin, cf, W, H);
-        }
     }
 
     #pragma omp parallel for schedule(dynamic, 16) if (PZ_PAR(n))
@@ -3059,33 +2890,30 @@ int pz_lensblur(pz_image* img, const pz_image* depth, float fx, float fy, float 
 
         for (x = 0; x < W; x++) {
             size_t i = (size_t)y * W + x;
-            float c = coc[i], o[3], f[3], cov, sf = 0;
+            float c = coc[i], a[3], b[3], t, o[3];
+            int lo;
 
-            memcpy(o, lin + i * 3, sizeof(o));
-
-            if (front) {
-                sf = lb_at(spread, sw, sh, sp, x, y);
-            }
-
-            if (c <= 0.05f && sf <= 0.5f) {
+            if (c <= 0.f) {
                 continue;
             }
 
-            if (c > 0.05f) {
-                lb_mix(lv, K, c, x, y, lin + i * 3, o, NULL);
+            /* between level lo (radius r_lo, or the photo itself) and lo + 1 */
+            lo = (int)(c / lv[0].r) - 1;
+            lo = lo >= K - 1 ? K - 2 : lo;
+            t = (c - (lo >= 0 ? lv[lo].r : 0.f)) / (lv[lo + 1].r - (lo >= 0 ? lv[lo].r : 0.f));
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+
+            if (lo < 0 || !lb_sample(&lv[lo], x, y, a)) {
+                memcpy(a, lin + i * 3, sizeof(a));
             }
 
-            /* the front layer over it, by its coverage */
-            if (sf > 0.5f && lb_mix(fv, K, sf, x, y, NULL, f, &cov)) {
-                cov = cov < 0 ? 0 : cov > 1 ? 1 : cov;
-
-                for (j = 0; j < 3; j++) {
-                    o[j] += (f[j] - o[j]) * cov;
-                }
+            if (!lb_sample(&lv[lo + 1], x, y, b)) {
+                memcpy(b, a, sizeof(b));
             }
 
             for (j = 0; j < 3; j++) {
-                float v = o[j] <= 0 ? 0 : powf(o[j], 1.f / 2.2f);
+                float v = a[j] + (b[j] - a[j]) * t;
+                v = v <= 0 ? 0 : powf(v, 1.f / 2.2f);
                 o[j] = v >= 1 ? 255.f : v * 255.f;
             }
 
@@ -3099,13 +2927,10 @@ done:
 
     for (k = 0; k < 12; k++) {
         free(lv[k].c);
-        free(fv[k].c);
     }
 
     pz_free(&D);
     free(coc);
-    free(cf);
-    free(spread);
     free(lin);
     return rc;
 }
