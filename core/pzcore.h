@@ -94,6 +94,27 @@ void pz_softfocus(pz_image* img, float amount);
 void pz_vignette(pz_image* img, float amount);
 /* an HDR look: shadows up, highlights down, local detail kept; amount 0..1 */
 void pz_hdr(pz_image* img, float amount);
+/* the tone mapper behind it: from 8-bit sRGB px, or from linear RGB floats
+ * lin3 (3 per pixel, may be far above 1), into out (W x H ARGB) */
+void pz_tonemap(const uint32_t* px, const float* lin3, int W, int H, float amount, uint32_t* out);
+
+/* ---- HDR merge of bracketed exposures (pzmerge.c) ---- */
+#define PZ_MERGE_MAX 5
+typedef struct {
+    int ref;                        /* the middle exposure: the others are aligned to it */
+    int w, h;
+    int dx[PZ_MERGE_MAX], dy[PZ_MERGE_MAX];  /* each frame's shift */
+    float ev[PZ_MERGE_MAX];         /* each frame's exposure, stops from ref */
+    float range_ev;                 /* stops of headroom over ref's white in the DNG */
+    float gain_ev;                  /* the merge's exposure over ref's, stops */
+    char error[256];
+} pz_merge_info;
+/* merge n (2..5) bracketed photos of one scene: out_dng gets a linear HDR
+ * DNG (with the tone-mapped merge as its preview), out_jpg the tone-mapped
+ * merge; either may be NULL. tone: the tone mapping's strength (0..1).
+ * Returns 0, or -1 with info->error. */
+int pz_hdr_merge(const char* const* paths, int n, const char* out_dng, const char* out_jpg,
+                 float tone, pz_merge_info* info);
 /* lens blur: depth (any size, gray, 255 = nearest) blurs each pixel by how
  * far it is in depth from the focus point (fx, fy: 0..1 of the image), up to
  * amount * 3% of the long side; 0 when done, -1 out of memory */

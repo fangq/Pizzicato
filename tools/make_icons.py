@@ -731,6 +731,17 @@ def _(c):
     sparkle(c, 100, 26, 20)
 
 
+@icon("hdrmerge")  # merge brackets to HDR: three stacked frames, dark to bright
+def _(c):
+    for k, (x, y) in enumerate(((10, 14), (26, 30), (42, 46))):
+        rrect(c, x, y, 70, 56, 8)
+        g = 0.25 + 0.3 * k
+        c.set_source_rgb(g, g, min(1, g + 0.15))
+        c.fill_preserve()
+        stroke(c, BLUE, W * 0.6)
+    sparkle(c, 98, 24, 18)
+
+
 @icon("smartsearch")  # describe-it search: a magnifier with a sparkle
 def _(c):
     c.arc(54, 56, 34, 0, 2 * math.pi)

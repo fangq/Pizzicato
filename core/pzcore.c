@@ -570,6 +570,7 @@ typedef struct {
     int main_w, main_h;
     int crop_w, crop_h; /* DNG DefaultCropSize */
     int is_dng;
+    int is_pzhdr;       /* a Pizzicato HDR merge: linear data, its preview is the photo */
 } tiff_scan;
 
 static double t_rational(const tiff_t* t, size_t off, int is_signed) {
@@ -878,6 +879,15 @@ static void walk_ifd(const tiff_t* t, uint32_t off, int depth, int is_exif, pz_m
             case 0xC612:
                 if (sc) {
                     sc->is_dng = 1;
+                }
+
+                break;
+
+            case 0xC614: /* UniqueCameraModel */
+                if (sc) {
+                    char us[128];
+                    t_string(t, voff, cnt, us, sizeof(us));
+                    sc->is_pzhdr = strstr(us, "(Pizzicato HDR merge)") != NULL;
                 }
 
                 break;
@@ -1894,6 +1904,25 @@ out:
 }
 
 static int load_raw(const char* path, int maxw, int maxh, int flags, pz_image* img, pz_meta* m) {
+    /* a Pizzicato HDR merge is shown by its (full-size, tone-mapped) preview
+     * even when raw previews are off: its raw data is linear HDR */
+    if (flags & PZ_NO_PREVIEW) {
+        int fd = open(path, O_RDONLY);
+
+        if (fd >= 0) {
+            tiff_scan sc;
+            pz_meta mm;
+            memset(&sc, 0, sizeof(sc));
+            memset(&mm, 0, sizeof(mm));
+
+            if (!raw_scan_header(fd, &mm, &sc) && sc.is_pzhdr) {
+                flags &= ~PZ_NO_PREVIEW;
+            }
+
+            close(fd);
+        }
+    }
+
     if (!(flags & PZ_NO_PREVIEW)) {
         int thumb = (flags & (PZ_THUMB | PZ_PREVIEW_ONLY)) != 0;
         pz_meta mm = *m;
@@ -3253,28 +3282,30 @@ int pz_sha256_file(const char* path, char hex[65]) {
 
 /* ---------------- HDR look ----------------
  *
- * One photo's tones mapped as HDR tone mapping does: log luminance is split
- * into a base (an edge-preserving smoothing: a self-guided filter) and the
- * detail on it. The base's range is compressed towards its bright end, so
- * the shadows come up; the top three stops are pulled down, most at the
- * bright end, so near-white areas come down while midtones keep their
- * level; the detail is boosted, so local contrast survives. The filter is computed on the photo shrunk to
- * about 640 px and applied at full size (the fast guided filter: its linear
- * coefficients are smooth, so they upsample), with a radius that is a fixed
- * share of the photo, so a preview looks like the export. */
+ * Tones mapped as HDR tone mapping does: log luminance is split into a base
+ * (an edge-preserving smoothing: a self-guided filter) and the detail on it.
+ * The base's range is compressed towards its bright end, so the shadows
+ * come up; the top three stops are pulled down, most at the bright end, so
+ * near-white areas come down while midtones keep their level; the detail is
+ * boosted, so local contrast survives. The filter is computed on the image
+ * shrunk to about 640 px and applied at full size (the fast guided filter:
+ * its linear coefficients are smooth, so they upsample), with a radius that
+ * is a fixed share of the image, so a preview looks like the export.
+ *
+ * pz_tonemap reads either 8-bit sRGB pixels (px) or linear RGB floats (lin,
+ * 3 per pixel, may be far above 1: a merged HDR); a bright end above white
+ * is brought down to white. */
 
-void pz_hdr(pz_image* img, float amount) {
-    const int W = img->w, H = img->h;
+void pz_tonemap(const uint32_t* px, const float* lin3, int W, int H, float amount, uint32_t* out) {
     const size_t n = (size_t)W * H;
     int s, lw, lh, r, y, k;
-    float* l, *lo, *a, *b, *t, lin[256];
-    double sum = 0;
+    float* l, *lo, *a, *b, *t, lin[256], hi = 0;
 
-    if (!img->px || amount <= 0.f || W < 4 || H < 4) {
+    if ((!px && !lin3) || !out || W < 4 || H < 4) {
         return;
     }
 
-    amount = amount > 1.f ? 1.f : amount;
+    amount = amount < 0.f ? 0.f : amount > 1.f ? 1.f : amount;
 
     for (k = 0; k < 256; k++) {
         lin[k] = powf(k / 255.f, 2.2f);
@@ -3301,10 +3332,17 @@ void pz_hdr(pz_image* img, float amount) {
         int x;
 
         for (x = 0; x < W; x++) {
-            uint32_t p = img->px[(size_t)y * W + x];
-            float Y = 0.2126f * lin[(p >> 16) & 255] + 0.7152f * lin[(p >> 8) & 255] +
-                      0.0722f * lin[p & 255];
-            l[(size_t)y * W + x] = log2f(Y + 1e-3f);
+            size_t i = (size_t)y * W + x;
+            float Y;
+
+            if (lin3) {
+                Y = 0.2126f * lin3[3 * i] + 0.7152f * lin3[3 * i + 1] + 0.0722f * lin3[3 * i + 2];
+            } else {
+                uint32_t p = px[i];
+                Y = 0.2126f * lin[(p >> 16) & 255] + 0.7152f * lin[(p >> 8) & 255] + 0.0722f * lin[p & 255];
+            }
+
+            l[i] = log2f((Y > 0 ? Y : 0) + 1e-3f);
         }
     }
 
@@ -3355,34 +3393,33 @@ void pz_hdr(pz_image* img, float amount) {
         lb_box(b, lw, lh, r);
     }
 
-    /* the bright end of the base (its 99th percentile, from the shrunk
-     * map): the range is compressed towards it, so the shadows come up and
-     * white stays about where it was, a little lower */
+    /* the bright end of the base: its 99th percentile, from the shrunk map */
     {
         size_t m = (size_t)lw * lh, i, cnt = 0;
-        int hist[512] = {0}, j;
+        int hist[1024] = {0}, j;
 
         for (i = 0; i < m; i++) {
-            int bin = (int)((lo[i] + 10.f) * 25.6f);  /* -10..+10 stops */
-            hist[bin < 0 ? 0 : bin > 511 ? 511 : bin]++;
+            int bin = (int)((lo[i] + 12.f) * 25.6f);  /* -12..+28 stops */
+            hist[bin < 0 ? 0 : bin > 1023 ? 1023 : bin]++;
         }
 
-        for (j = 511; j > 0 && cnt * 100 < m; j--) {
+        for (j = 1023; j > 0 && cnt * 100 < m; j--) {
             cnt += hist[j];
         }
 
-        sum = j / 25.6 - 10.0;
+        hi = j / 25.6f - 12.f;
     }
 
     /* base and detail at full size, then the tone curve */
     {
-        const float hi = (float)sum;
         const float comp = 1.f - 0.55f * amount;    /* the base's range */
         const float boost = 1.f + 0.9f * amount;    /* the detail */
         const float sat = 1.f + 0.2f * amount;
         /* the highlights down: up to ~0.9 stop at the bright end, fading
          * out three stops below it, so midtones keep their level */
         const float pull = 0.9f * amount;
+        /* where the bright end goes: where it is, or white if above */
+        const float top = hi < 0 ? hi : 0;
 
         #pragma omp parallel for schedule(static) if (PZ_PAR(n))
 
@@ -3399,9 +3436,8 @@ void pz_hdr(pz_image* img, float amount) {
 
             for (x = 0; x < W; x++) {
                 size_t i = (size_t)y * W + x;
-                float fx = (x + 0.5f) / s - 0.5f, ax, A, B, base, det, nl, ratio, Y, rgb[3], Yn;
+                float fx = (x + 0.5f) / s - 0.5f, ax, A, B, base, det, nl, ratio, Y, rgb[3], Yn, d, w;
                 int x0, x1;
-                uint32_t p = img->px[i];
 
                 fx = fx < 0 ? 0 : fx;
                 x0 = (int)fx;
@@ -3414,19 +3450,25 @@ void pz_hdr(pz_image* img, float amount) {
                     (b[(size_t)y1 * lw + x0] * (1 - ax) + b[(size_t)y1 * lw + x1] * ax) * ay;
                 base = A * l[i] + B;
                 det = l[i] - base;
-                {
-                    float d = base - hi, w = (d + 3.f) / 3.f;
-
-                    w = w < 0 ? 0 : w > 1 ? 1 : w;
-                    w = w * w * (3 - 2 * w);
-                    /* above the bright end the range shrinks twice as much */
-                    nl = hi + d * (d > 0 ? 0.5f * comp : comp) - pull * w + det * boost;
-                }
-                /* no brighter than white before the shoulder */
+                d = base - hi;
+                w = (d + 3.f) / 3.f;
+                w = w < 0 ? 0 : w > 1 ? 1 : w;
+                w = w * w * (3 - 2 * w);
+                /* above the bright end the range shrinks twice as much */
+                nl = top + d * (d > 0 ? 0.5f * comp : comp) - pull * w + det * boost;
                 ratio = exp2f(nl - l[i]);
-                rgb[0] = lin[(p >> 16) & 255];
-                rgb[1] = lin[(p >> 8) & 255];
-                rgb[2] = lin[p & 255];
+
+                if (lin3) {
+                    for (c = 0; c < 3; c++) {
+                        rgb[c] = lin3[3 * i + c] > 0 ? lin3[3 * i + c] : 0;
+                    }
+                } else {
+                    uint32_t p = px[i];
+                    rgb[0] = lin[(p >> 16) & 255];
+                    rgb[1] = lin[(p >> 8) & 255];
+                    rgb[2] = lin[p & 255];
+                }
+
                 Y = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2] + 1e-6f;
                 Yn = Y * ratio;
 
@@ -3441,8 +3483,8 @@ void pz_hdr(pz_image* img, float amount) {
                     rgb[c] = v * 255.f;
                 }
 
-                img->px[i] = (p & 0xFF000000u) | ((uint32_t)lrintf(rgb[0]) << 16) |
-                             ((uint32_t)lrintf(rgb[1]) << 8) | (uint32_t)lrintf(rgb[2]);
+                out[i] = (px ? px[i] & 0xFF000000u : 0xFF000000u) | ((uint32_t)lrintf(rgb[0]) << 16) |
+                         ((uint32_t)lrintf(rgb[1]) << 8) | (uint32_t)lrintf(rgb[2]);
             }
         }
     }
@@ -3453,4 +3495,12 @@ done:
     free(a);
     free(b);
     free(t);
+}
+
+void pz_hdr(pz_image* img, float amount) {
+    if (!img->px || amount <= 0.f || img->w < 4 || img->h < 4) {
+        return;
+    }
+
+    pz_tonemap(img->px, NULL, img->w, img->h, amount, img->px);
 }

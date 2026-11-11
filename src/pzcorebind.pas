@@ -32,6 +32,20 @@ type
   Tpz_hist = array[0..3, 0..255] of cuint32;
 
 const
+  PZ_MERGE_MAX = 5;
+
+type
+  { pzmerge.c's pz_merge_info }
+  Tpz_merge_info = record
+    ref, w, h: cint;
+    dx, dy: array[0..PZ_MERGE_MAX - 1] of cint;
+    ev: array[0..PZ_MERGE_MAX - 1] of cfloat;
+    range_ev, gain_ev: cfloat;
+    error: array[0..255] of AnsiChar;
+  end;
+  Ppz_merge_info = ^Tpz_merge_info;
+
+const
   PZ_FMT_UNKNOWN = 0;
   PZ_FMT_JPEG = 1;
   PZ_FMT_PNG = 2;
@@ -78,6 +92,9 @@ procedure pz_warm(img: Ppz_image); cdecl; external;
 procedure pz_sharpen(img: Ppz_image; amount, radius: cfloat); cdecl; external;
 procedure pz_softfocus(img: Ppz_image; amount: cfloat); cdecl; external;
 procedure pz_hdr(img: Ppz_image; amount: cfloat); cdecl; external;
+{ merge 2..5 bracketed photos into an HDR DNG and/or a tone-mapped JPEG }
+function pz_hdr_merge(paths: PPAnsiChar; n: cint; out_dng, out_jpg: PAnsiChar;
+  tone: cfloat; info: Ppz_merge_info): cint; cdecl; external;
 procedure pz_vignette(img: Ppz_image; amount: cfloat); cdecl; external;
 function pz_lensblur(img: Ppz_image; depth: Ppz_image; fx, fy, amount: cfloat): cint;
   cdecl; external;

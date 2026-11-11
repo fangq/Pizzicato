@@ -221,6 +221,7 @@ type
     FTreeSync: Boolean;
     FTreeDirty: Boolean;
     FDirtyFolders: TList;
+    FMergeFolder: TPzFolder;  // where an HDR merge is writing
     FCurLevel: Integer;        // quality level currently displayed
     FLastRenderMs: Double;
     FOpenT0: Double;
@@ -356,6 +357,8 @@ type
     procedure RotRClick(Sender: TObject);
     procedure ZoomClick(Sender: TObject);
     procedure ExportClick(Sender: TObject);
+    procedure MergeHDRClick(Sender: TObject);
+    procedure MergeDone(T: TObject);
     procedure UndoClick(Sender: TObject);
     procedure RedoClick(Sender: TObject);
     procedure UndoAllClick(Sender: TObject);
@@ -2394,8 +2397,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s', [SRScale,
-            ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s',
+            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -3800,6 +3803,178 @@ begin
 end;
 
 { export size: the photo's own, or an AI upscale (when the model is there) }
+{ ---------------- HDR merge of bracketed photos ---------------- }
+
+type
+  TMergeThread = class(TThread)
+    Paths: TStringList;
+    OutDng, OutJpg: string;
+    Info: Tpz_merge_info;
+    RC: Integer;
+    procedure Execute; override;
+    procedure Done;
+    destructor Destroy; override;
+  end;
+
+procedure TMergeThread.Execute;
+var
+  A: array of PAnsiChar;
+  i: Integer;
+begin
+  SetLength(A, Paths.Count);
+  for i := 0 to Paths.Count - 1 do
+    A[i] := PAnsiChar(Paths[i]);
+  FillChar(Info, SizeOf(Info), 0);
+  { '' = not that one: nil, not an empty name }
+  RC := pz_hdr_merge(@A[0], Paths.Count, PAnsiChar(Pointer(OutDng)),
+    PAnsiChar(Pointer(OutJpg)), 0.6, @Info);
+  Synchronize(@Done);
+end;
+
+procedure TMergeThread.Done;
+begin
+  MainFrm.MergeDone(Self);
+end;
+
+destructor TMergeThread.Destroy;
+begin
+  Paths.Free;
+  inherited Destroy;
+end;
+
+{ a free name next to Base: Base + Suffix, else with -2, -3, ... }
+function FreeName(const Base, Ext: string): string;
+var
+  k: Integer;
+begin
+  Result := Base + Ext;
+  k := 2;
+  while FileExists(Result) do
+  begin
+    Result := Format('%s-%d%s', [Base, k, Ext]);
+    Inc(k);
+  end;
+end;
+
+procedure TMainForm.MergeHDRClick(Sender: TObject);
+var
+  L: TList;
+  F: TForm;
+  R: TRadioGroup;
+  B1, B2: TButton;
+  T: TMergeThread;
+  i, Kind: Integer;
+  P: TPzPhoto;
+  Names: TStringList;
+  Base: string;
+begin
+  L := TList.Create;
+  Names := TStringList.Create;
+  try
+    TrayPhotos(L);
+    if (L.Count < 2) or (L.Count > PZ_MERGE_MAX) then
+    begin
+      MessageDlg('Merge to HDR', Format('Select 2 to %d bracketed photos of the same ' +
+        'scene (the same size, taken one after another), then Merge to HDR.',
+        [PZ_MERGE_MAX]), mtInformation, [mbOK], 0);
+      Exit;
+    end;
+    for i := 1 to L.Count - 1 do
+      if TPzPhoto(L[i]).Folder <> TPzPhoto(L[0]).Folder then
+      begin
+        MessageDlg('Merge to HDR', 'The photos to merge must be in the same album.',
+          mtInformation, [mbOK], 0);
+        Exit;
+      end;
+    F := TForm.CreateNew(nil);
+    try
+      F.Caption := Format('Merge %d photos to HDR', [L.Count]);
+      F.Width := 380;
+      F.Height := 200;
+      F.Position := poOwnerFormCenter;
+      R := TRadioGroup.Create(F);
+      R.Parent := F;
+      R.SetBounds(10, 8, 360, 130);
+      R.Caption := 'Save in the album as';
+      R.Items.Add('HDR DNG (a raw with the whole range)');
+      R.Items.Add('HDR DNG and a tone-mapped JPEG');
+      R.Items.Add('Tone-mapped JPEG only');
+      R.ItemIndex := 0;
+      B1 := TButton.Create(F);
+      B1.Parent := F;
+      B1.SetBounds(190, 150, 84, 30);
+      B1.Caption := 'Merge';
+      B1.ModalResult := mrOk;
+      B1.Default := True;
+      B2 := TButton.Create(F);
+      B2.Parent := F;
+      B2.SetBounds(284, 150, 84, 30);
+      B2.Caption := 'Cancel';
+      B2.ModalResult := mrCancel;
+      B2.Cancel := True;
+      if F.ShowModal <> mrOk then
+        Exit;
+      Kind := R.ItemIndex;
+    finally
+      F.Free;
+    end;
+    T := TMergeThread.Create(True);
+    T.FreeOnTerminate := True;
+    T.Paths := TStringList.Create;
+    for i := 0 to L.Count - 1 do
+    begin
+      P := TPzPhoto(L[i]);
+      T.Paths.Add(P.Path);
+      Names.Add(P.Name);
+    end;
+    { named after the first of them }
+    Names.Sort;
+    Base := IncludeTrailingPathDelimiter(TPzPhoto(L[0]).Folder.Path) +
+      ChangeFileExt(Names[0], '') + '_HDR';
+    if Kind <> 2 then
+      T.OutDng := FreeName(Base, '.dng');
+    if Kind <> 0 then
+      T.OutJpg := FreeName(Base, '.jpg');
+    FMergeFolder := TPzPhoto(L[0]).Folder;
+    T.Start;
+    Status.SimpleText := Format('Merging %d photos to HDR …', [L.Count]);
+  finally
+    Names.Free;
+    L.Free;
+  end;
+end;
+
+procedure TMainForm.MergeDone(T: TObject);
+var
+  M: TMergeThread;
+  S, Out: string;
+  i: Integer;
+begin
+  M := TMergeThread(T);
+  if M.RC <> 0 then
+  begin
+    Status.SimpleText := 'HDR merge failed';
+    MessageDlg('Merge to HDR', 'The merge failed: ' + StrPas(M.Info.error),
+      mtError, [mbOK], 0);
+    Exit;
+  end;
+  S := '';
+  for i := 0 to M.Paths.Count - 1 do
+    { (FPC's Format has no '+' flag) }
+    S := S + Format('%s%s %s%.1f EV (moved %d,%d)',
+      [IfThen(S = '', '', ', '), ExtractFileName(M.Paths[i]),
+      IfThen(M.Info.ev[i] >= 0, '+', ''), M.Info.ev[i], M.Info.dx[i], M.Info.dy[i]]);
+  Out := ExtractFileName(M.OutDng);
+  if M.OutJpg <> '' then
+    Out := Trim(Out + ' ' + ExtractFileName(M.OutJpg));
+  Status.SimpleText := Format('HDR merge saved: %s  (%s; %.1f EV over the middle frame)',
+    [Out, S, M.Info.range_ev + M.Info.gain_ev]);
+  { the new file: the scanner finds it }
+  if (FMergeFolder <> nil) and (Lib.Folders.IndexOf(FMergeFolder) >= 0) then
+    FMergeFolder.DirMTime := 0;
+  Lib.StartScan;
+end;
+
 function AskExportScale(out Scale: Integer): Boolean;
 var
   F: TForm;
@@ -5364,6 +5539,7 @@ begin
   Item(M, 'Rotate Counter-clockwise', 'rotleft', @TRotLClick);
   Item(M, 'Add Tag…', 'tag', @TTagClick);
   Item(M, 'Hide / Unhide', 'hide', @MHideClick);
+  Item(M, 'Merge Bracketed Photos to HDR…', 'hdrmerge', @MergeHDRClick);
   Sep(M);
   Item(M, 'Open with Default Application', '', @MDefaultAppClick);
   Item(M, 'Show in File Manager', 'folder', @MShowFileClick);
@@ -5563,6 +5739,7 @@ begin
   AddMI(PmPhoto, 'Undo All Edits', 'undoall', '', @MUndoAllClick);
   AddMI(PmPhoto, '-', '', '', nil);
   AddMI(PmPhoto, 'Export…', 'export', '', @MExportClick);
+  AddMI(PmPhoto, 'Merge to HDR…', 'hdrmerge', '', @MergeHDRClick);
   AddMI(PmPhoto, 'Copy File Path', '', '', @MCopyPathClick);
   AddMI(PmPhoto, 'Show in File Manager', 'folder', '', @MShowFileClick);
   AddMI(PmPhoto, 'Delete from Disk…', 'trash', 'Del', @MDeleteClick);

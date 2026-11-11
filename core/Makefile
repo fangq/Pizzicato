@@ -23,7 +23,10 @@ endif
 pzcore.o: pzcore.c pzcore.h
 	$(CC) $(CFLAGS) $(INCS) -c $< -o $@
 
-libpzcore.a: pzcore.o
+pzmerge.o: pzmerge.c pzcore.h
+	$(CC) $(CFLAGS) $(INCS) -c $< -o $@
+
+libpzcore.a: pzcore.o pzmerge.o
 	ar rcs $@ $^
 
 pzai_mnn.o: pzai.cpp pzai.h pzcore.h
