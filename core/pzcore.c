@@ -3255,9 +3255,10 @@ int pz_sha256_file(const char* path, char hex[65]) {
  *
  * One photo's tones mapped as HDR tone mapping does: log luminance is split
  * into a base (an edge-preserving smoothing: a self-guided filter) and the
- * detail on it. The base's range is compressed about its mean -- shadows
- * come up, highlights down -- and the detail is boosted, so local contrast
- * survives the compression. The filter is computed on the photo shrunk to
+ * detail on it. The base's range is compressed towards its bright end, so
+ * the shadows come up; the top three stops are pulled down, most at the
+ * bright end, so near-white areas come down while midtones keep their
+ * level; the detail is boosted, so local contrast survives. The filter is computed on the photo shrunk to
  * about 640 px and applied at full size (the fast guided filter: its linear
  * coefficients are smooth, so they upsample), with a radius that is a fixed
  * share of the photo, so a preview looks like the export. */
@@ -3379,7 +3380,9 @@ void pz_hdr(pz_image* img, float amount) {
         const float comp = 1.f - 0.55f * amount;    /* the base's range */
         const float boost = 1.f + 0.9f * amount;    /* the detail */
         const float sat = 1.f + 0.2f * amount;
-        const float anchor = hi - 0.3f * amount;
+        /* the highlights down: up to ~0.9 stop at the bright end, fading
+         * out three stops below it, so midtones keep their level */
+        const float pull = 0.9f * amount;
 
         #pragma omp parallel for schedule(static) if (PZ_PAR(n))
 
@@ -3411,7 +3414,14 @@ void pz_hdr(pz_image* img, float amount) {
                     (b[(size_t)y1 * lw + x0] * (1 - ax) + b[(size_t)y1 * lw + x1] * ax) * ay;
                 base = A * l[i] + B;
                 det = l[i] - base;
-                nl = anchor + (base - hi) * comp + det * boost;
+                {
+                    float d = base - hi, w = (d + 3.f) / 3.f;
+
+                    w = w < 0 ? 0 : w > 1 ? 1 : w;
+                    w = w * w * (3 - 2 * w);
+                    /* above the bright end the range shrinks twice as much */
+                    nl = hi + d * (d > 0 ? 0.5f * comp : comp) - pull * w + det * boost;
+                }
                 /* no brighter than white before the shoulder */
                 ratio = exp2f(nl - l[i]);
                 rgb[0] = lin[(p >> 16) & 255];
@@ -3420,9 +3430,9 @@ void pz_hdr(pz_image* img, float amount) {
                 Y = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2] + 1e-6f;
                 Yn = Y * ratio;
 
-                /* a soft shoulder over 0.7: highlights roll off, never clip hard */
-                if (Yn > 0.7f) {
-                    Yn = 0.7f + 0.3f * tanhf((Yn - 0.7f) / 0.3f);
+                /* a soft shoulder over 0.55: highlights roll off, never clip hard */
+                if (Yn > 0.55f) {
+                    Yn = 0.55f + 0.45f * tanhf((Yn - 0.55f) / 0.45f);
                 }
 
                 for (c = 0; c < 3; c++) {
