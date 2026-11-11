@@ -3250,3 +3250,197 @@ int pz_sha256_file(const char* path, char hex[65]) {
     return 0;
 }
 
+
+/* ---------------- HDR look ----------------
+ *
+ * One photo's tones mapped as HDR tone mapping does: log luminance is split
+ * into a base (an edge-preserving smoothing: a self-guided filter) and the
+ * detail on it. The base's range is compressed about its mean -- shadows
+ * come up, highlights down -- and the detail is boosted, so local contrast
+ * survives the compression. The filter is computed on the photo shrunk to
+ * about 640 px and applied at full size (the fast guided filter: its linear
+ * coefficients are smooth, so they upsample), with a radius that is a fixed
+ * share of the photo, so a preview looks like the export. */
+
+void pz_hdr(pz_image* img, float amount) {
+    const int W = img->w, H = img->h;
+    const size_t n = (size_t)W * H;
+    int s, lw, lh, r, y, k;
+    float* l, *lo, *a, *b, *t, lin[256];
+    double sum = 0;
+
+    if (!img->px || amount <= 0.f || W < 4 || H < 4) {
+        return;
+    }
+
+    amount = amount > 1.f ? 1.f : amount;
+
+    for (k = 0; k < 256; k++) {
+        lin[k] = powf(k / 255.f, 2.2f);
+    }
+
+    s = (W > H ? W : H) / 640;
+    s = s < 1 ? 1 : s;
+    lw = (W + s - 1) / s;
+    lh = (H + s - 1) / s;
+    l = (float*)malloc(n * sizeof(float));
+    lo = (float*)calloc((size_t)lw * lh, sizeof(float));
+    a = (float*)calloc((size_t)lw * lh, sizeof(float));
+    b = (float*)calloc((size_t)lw * lh, sizeof(float));
+    t = (float*)calloc((size_t)lw * lh, sizeof(float));
+
+    if (!l || !lo || !a || !b || !t) {
+        goto done;
+    }
+
+    /* log2 luminance, and its block means */
+    #pragma omp parallel for schedule(static) if (PZ_PAR(n))
+
+    for (y = 0; y < H; y++) {
+        int x;
+
+        for (x = 0; x < W; x++) {
+            uint32_t p = img->px[(size_t)y * W + x];
+            float Y = 0.2126f * lin[(p >> 16) & 255] + 0.7152f * lin[(p >> 8) & 255] +
+                      0.0722f * lin[p & 255];
+            l[(size_t)y * W + x] = log2f(Y + 1e-3f);
+        }
+    }
+
+    for (y = 0; y < H; y++) {
+        int x;
+
+        for (x = 0; x < W; x++) {
+            lo[(size_t)(y / s) * lw + x / s] += l[(size_t)y * W + x];
+        }
+    }
+
+    for (y = 0; y < lh; y++) {
+        int x;
+
+        for (x = 0; x < lw; x++) {
+            int bw = (x + 1) * s > W ? W - x * s : s, bh = (y + 1) * s > H ? H - y * s : s;
+            lo[(size_t)y * lw + x] /= (float)(bw * bh);
+        }
+    }
+
+    /* the guided filter: a = var / (var + eps), b = mean (1 - a), both
+     * smoothed; eps (in stops squared) keeps edges of about a stop */
+    {
+        const float eps = 0.25f;
+        const size_t m = (size_t)lw * lh;
+        size_t i;
+
+        r = (int)lrintf(0.025f * (lw > lh ? lw : lh));
+        r = r < 2 ? 2 : r;
+        memcpy(a, lo, m * sizeof(float));
+
+        for (i = 0; i < m; i++) {
+            t[i] = lo[i] * lo[i];
+        }
+
+        lb_box(a, lw, lh, r);
+        lb_box(t, lw, lh, r);
+
+        for (i = 0; i < m; i++) {
+            float var = t[i] - a[i] * a[i];
+            var = var < 0 ? 0 : var;
+            b[i] = a[i];
+            a[i] = var / (var + eps);
+            b[i] *= 1.f - a[i];
+        }
+
+        lb_box(a, lw, lh, r);
+        lb_box(b, lw, lh, r);
+    }
+
+    /* the bright end of the base (its 99th percentile, from the shrunk
+     * map): the range is compressed towards it, so the shadows come up and
+     * white stays about where it was, a little lower */
+    {
+        size_t m = (size_t)lw * lh, i, cnt = 0;
+        int hist[512] = {0}, j;
+
+        for (i = 0; i < m; i++) {
+            int bin = (int)((lo[i] + 10.f) * 25.6f);  /* -10..+10 stops */
+            hist[bin < 0 ? 0 : bin > 511 ? 511 : bin]++;
+        }
+
+        for (j = 511; j > 0 && cnt * 100 < m; j--) {
+            cnt += hist[j];
+        }
+
+        sum = j / 25.6 - 10.0;
+    }
+
+    /* base and detail at full size, then the tone curve */
+    {
+        const float hi = (float)sum;
+        const float comp = 1.f - 0.55f * amount;    /* the base's range */
+        const float boost = 1.f + 0.9f * amount;    /* the detail */
+        const float sat = 1.f + 0.2f * amount;
+        const float anchor = hi - 0.3f * amount;
+
+        #pragma omp parallel for schedule(static) if (PZ_PAR(n))
+
+        for (y = 0; y < H; y++) {
+            int x, c;
+            float fy = (y + 0.5f) / s - 0.5f, ay;
+            int y0, y1;
+
+            fy = fy < 0 ? 0 : fy;
+            y0 = (int)fy;
+            ay = fy - y0;
+            y0 = y0 < lh ? y0 : lh - 1;
+            y1 = y0 + 1 < lh ? y0 + 1 : y0;
+
+            for (x = 0; x < W; x++) {
+                size_t i = (size_t)y * W + x;
+                float fx = (x + 0.5f) / s - 0.5f, ax, A, B, base, det, nl, ratio, Y, rgb[3], Yn;
+                int x0, x1;
+                uint32_t p = img->px[i];
+
+                fx = fx < 0 ? 0 : fx;
+                x0 = (int)fx;
+                ax = fx - x0;
+                x0 = x0 < lw ? x0 : lw - 1;
+                x1 = x0 + 1 < lw ? x0 + 1 : x0;
+                A = (a[(size_t)y0 * lw + x0] * (1 - ax) + a[(size_t)y0 * lw + x1] * ax) * (1 - ay) +
+                    (a[(size_t)y1 * lw + x0] * (1 - ax) + a[(size_t)y1 * lw + x1] * ax) * ay;
+                B = (b[(size_t)y0 * lw + x0] * (1 - ax) + b[(size_t)y0 * lw + x1] * ax) * (1 - ay) +
+                    (b[(size_t)y1 * lw + x0] * (1 - ax) + b[(size_t)y1 * lw + x1] * ax) * ay;
+                base = A * l[i] + B;
+                det = l[i] - base;
+                nl = anchor + (base - hi) * comp + det * boost;
+                /* no brighter than white before the shoulder */
+                ratio = exp2f(nl - l[i]);
+                rgb[0] = lin[(p >> 16) & 255];
+                rgb[1] = lin[(p >> 8) & 255];
+                rgb[2] = lin[p & 255];
+                Y = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2] + 1e-6f;
+                Yn = Y * ratio;
+
+                /* a soft shoulder over 0.7: highlights roll off, never clip hard */
+                if (Yn > 0.7f) {
+                    Yn = 0.7f + 0.3f * tanhf((Yn - 0.7f) / 0.3f);
+                }
+
+                for (c = 0; c < 3; c++) {
+                    float v = Yn * powf(rgb[c] / Y, sat);
+                    v = v <= 0 ? 0 : v >= 1 ? 1 : powf(v, 1.f / 2.2f);
+                    rgb[c] = v * 255.f;
+                }
+
+                img->px[i] = (p & 0xFF000000u) | ((uint32_t)lrintf(rgb[0]) << 16) |
+                             ((uint32_t)lrintf(rgb[1]) << 8) | (uint32_t)lrintf(rgb[2]);
+            }
+        }
+    }
+
+done:
+    free(l);
+    free(lo);
+    free(a);
+    free(b);
+    free(t);
+}

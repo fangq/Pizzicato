@@ -92,6 +92,8 @@ void pz_warm(pz_image* img);
 void pz_sharpen(pz_image* img, float amount, float radius); /* unsharp mask */
 void pz_softfocus(pz_image* img, float amount);
 void pz_vignette(pz_image* img, float amount);
+/* an HDR look: shadows up, highlights down, local detail kept; amount 0..1 */
+void pz_hdr(pz_image* img, float amount);
 /* lens blur: depth (any size, gray, 255 = nearest) blurs each pixel by how
  * far it is in depth from the focus point (fx, fy: 0..1 of the image), up to
  * amount * 3% of the long side; 0 when done, -1 out of memory */

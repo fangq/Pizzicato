@@ -26,7 +26,8 @@ type
 
   TSliderKind = (skFill, skTilt, skTFill, skTHigh, skTShadow, skTTemp,
     skBright, skContrast,
-    skSharpen, skSat, skBoost, skSoft, skVignette, skDenoise, skDeblur, skLens, skFace);
+    skSharpen, skSat, skBoost, skSoft, skVignette, skHDR, skDenoise,
+    skDeblur, skLens, skFace);
 
   { TMainForm }
 
@@ -878,6 +879,7 @@ var
   Y: Integer;
   B: TBitBtn;
   P: TPanel;
+  SB: TScrollBox;
   BtnCropTile: TSpeedButton;
 
   procedure EffTile(AParent: TWinControl; const Cap, Name, Tip: string; X, YY: Integer);
@@ -1046,15 +1048,27 @@ begin
   TS.Caption := 'Effects';
   TabIcon('tab_effects');
   TabEffects := TS;
-  EffTile(TS, 'B && W', 'bw', 'Convert to black and white', 4, 4);
-  EffTile(TS, 'Sepia', 'sepia', 'Old-photo brown tone', 86, 4);
-  EffTile(TS, 'Warmify', 'warm', 'Warmer colours', 168, 4);
+  { the effects scroll when the window is too short for all the sliders }
+  SB := TScrollBox.Create(Self);
+  SB.Parent := TS;
+  SB.Align := alClient;
+  SB.BorderStyle := bsNone;
+  SB.HorzScrollBar.Visible := False;
+  SB.VertScrollBar.Tracking := True;
+  SB.ParentColor := True;
+  EffTile(SB, 'B && W', 'bw', 'Convert to black and white', 4, 4);
+  EffTile(SB, 'Sepia', 'sepia', 'Old-photo brown tone', 86, 4);
+  EffTile(SB, 'Warmify', 'warm', 'Warmer colours', 168, 4);
   Y := 84;
-  AddSlider(TS, 'Sharpen', 0, 100, skSharpen, Y);
-  AddSlider(TS, 'Saturation', 0, 100, skSat, Y);
-  AddSlider(TS, 'Boost', 0, 100, skBoost, Y);
-  AddSlider(TS, 'Soft Focus', 0, 100, skSoft, Y);
-  AddSlider(TS, 'Vignette', 0, 100, skVignette, Y);
+  AddSlider(SB, 'HDR', 0, 100, skHDR, Y);
+  AddSlider(SB, 'Sharpen', 0, 100, skSharpen, Y);
+  AddSlider(SB, 'Saturation', 0, 100, skSat, Y);
+  AddSlider(SB, 'Boost', 0, 100, skBoost, Y);
+  AddSlider(SB, 'Soft Focus', 0, 100, skSoft, Y);
+  AddSlider(SB, 'Vignette', 0, 100, skVignette, Y);
+  Sliders[skHDR].Hint :=
+    'An HDR look from one photo: shadows up, highlights down, local detail kept';
+  Sliders[skHDR].ShowHint := True;
 
   { AI: the neural-network tools (GPU), each with its options under the tiles }
   TS := Pages.AddTabSheet;
@@ -2380,8 +2394,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s',
-            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s', [SRScale,
+            ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -3180,7 +3194,8 @@ begin
         Round(FArg(L, 0) / 12 * 100)
     else if L.Name = 'pzsoft' then T[skSoft] := Round(FArg(L, 0) * 100)
     else if L.Name = 'pzvignette' then T[skVignette] :=
-        Round(FArg(L, 0) * 100);
+        Round(FArg(L, 0) * 100)
+    else if L.Name = 'pzhdr' then T[skHDR] := Round(FArg(L, 0) * 100);
   finally
     { the denoise step is first in the chain, not last }
     if PnlDenoise <> nil then
@@ -3363,6 +3378,7 @@ begin
     skBoost: SetLastFilter('Boost', [FmtF(Sliders[skBoost].Position / 100 * 12)]);
     skSoft: SetLastFilter('pzsoft', [SV(Sliders[skSoft])]);
     skVignette: SetLastFilter('pzvignette', [SV(Sliders[skVignette])]);
+    skHDR: SetLastFilter('pzhdr', [SV(Sliders[skHDR])]);
   end;
 end;
 

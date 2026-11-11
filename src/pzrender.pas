@@ -129,7 +129,9 @@ begin
     else if N = 'pzvignette' then
       pz_vignette(@Img, FArg(F, 0, 0.5))
     else if N = 'pzsoft' then
-      pz_softfocus(@Img, FArg(F, 0, 0.5));
+      pz_softfocus(@Img, FArg(F, 0, 0.5))
+    else if N = 'pzhdr' then
+      pz_hdr(@Img, FArg(F, 0, 0.5));
     { pzdenoise, pzdeblur, pzremove and pzlensblur (AI) are applied by their
       callers before the chain, pzsr (AI upscale) between its geometry and
       the rest; retouch and unknown filters are kept but not rendered }
@@ -166,7 +168,8 @@ function IsKnownFilter(const Name: string): Boolean;
 begin
   case Name of
     'fill', 'finetune2', 'autolight', 'autocolor', 'enhance', 'sat', 'Boost', 'bw',
-    'sepia', 'warm', 'unsharp2', 'tilt', 'crop64', 'pzbc', 'pzvignette', 'pzsoft',
+    'sepia', 'warm', 'unsharp2', 'tilt', 'crop64', 'pzbc', 'pzvignette',
+    'pzsoft', 'pzhdr',
     'pzdenoise', 'pzdeblur', 'pzlensblur', 'pzsr':
       Result := True;
     else
