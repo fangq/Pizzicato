@@ -28,7 +28,7 @@ const
     "...&file=" prefix works as well as a directory URL ending in /) }
   PZ_MODELS_URL_DEFAULT = '';
 
-  PZ_BUNDLES: array[0..8] of TPzBundle = (
+  PZ_BUNDLES: array[0..10] of TPzBundle = (
     (Name: 'denoise'; Title: 'AI Denoise'; Zip: 'pizzicato-denoise-v1.zip';
     Bytes: 214624528; Sha256:
     '2e954b40f9af3272cfb878c2f3b0cb6def03e9da8ede202073aaea3339f6dd92';
@@ -46,10 +46,19 @@ const
     Bytes: 45878572; Sha256:
     'dd4a93a5dbb3578109f4c514c1c15d147dc76e23a797f4fcbab4a7aa7c2a1544';
     Files: 'depth_anything_v2s.mnn'),
-    (Name: 'upscale'; Title: 'AI Upscale (on export)'; Zip: 'pizzicato-upscale-v1.zip';
+    (Name: 'upscale'; Title: 'AI Upscale'; Zip: 'pizzicato-upscale-v1.zip';
     Bytes: 2293860; Sha256:
     'c2bf830b82591c29ab2b39426a3d0151d24ff8ab276579231015f270ba2d13d0';
     Files: 'esrgan_x4v3.mnn'),
+    (Name: 'upscale-hq'; Title: 'AI Upscale, sharp detail';
+    Zip: 'pizzicato-upscale-hq-v1.zip';
+    Bytes: 31017423; Sha256:
+    '1380c2953e6d91372043dfcfc09938199fa74633ca26a2d04d3c1dd42e21d70c';
+    Files: 'esrgan_x4plus.mnn'),
+    (Name: 'facerestore'; Title: 'AI Face Restore'; Zip: 'pizzicato-facerestore-v1.zip';
+    Bytes: 161336254; Sha256:
+    '8a581f264e88888d51ee2f154909818dea4f082843cfa5ea2262a5a40d10be99';
+    Files: 'gfpgan_v14.mnn face_yunet.mnn'),
     (Name: 'remove'; Title: 'Remove (select and fill in)';
     Zip: 'pizzicato-remove-v1.zip';
     Bytes: 152603577; Sha256:
@@ -148,7 +157,7 @@ end;
 function PzBundleOfKind(K: TPzAIKind): string;
 const
   N: array[TPzAIKind] of string = ('denoise', 'denoise-hq', 'upscale', 'remove',
-    'deblur', 'lensblur');
+    'deblur', 'lensblur', 'upscale-hq', 'facerestore');
 begin
   Result := N[K];
 end;

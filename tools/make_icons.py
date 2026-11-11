@@ -717,6 +717,20 @@ def _(c):
     person(c, 86, 64, 24, GREEN)
 
 
+@icon("facerestore")  # restore faces: a face with a sparkle
+def _(c):
+    c.arc(60, 64, 40, 0, 2 * math.pi)
+    pale(c)
+    stroke(c, BLUE, W)
+    for ex in (46, 74):
+        c.arc(ex, 56, 5, 0, 2 * math.pi)
+        c.set_source_rgb(0.2, 0.3, 0.6)
+        c.fill()
+    c.arc(60, 70, 18, 0.15 * math.pi, 0.85 * math.pi)
+    stroke(c, BLUE, W * 0.7)
+    sparkle(c, 100, 26, 20)
+
+
 @icon("smartsearch")  # describe-it search: a magnifier with a sparkle
 def _(c):
     c.arc(54, 56, 34, 0, 2 * math.pi)

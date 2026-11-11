@@ -122,6 +122,18 @@ int pz_ai_face_embed(pz_ai* rec, const pz_image* img, const pz_face* f, float* e
     return -1;
 }
 
+int pz_ai_face_restore(pz_ai* det, pz_ai* gfp, pz_image* img, int* nfaces) {
+    (void)det;
+    (void)gfp;
+    (void)img;
+
+    if (nfaces) {
+        *nfaces = 0;
+    }
+
+    return -1;
+}
+
 int pz_ai_sam_encode(pz_ai* enc, const pz_image* img, float* emb) {
     (void)enc;
     (void)img;

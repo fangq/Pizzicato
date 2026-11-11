@@ -12,6 +12,8 @@
  *   pzai_cli [-d ...] [-t size] --lensblur depth.mnn photo "x,y" amount out.jpg
  *       (focus at x,y -- 0..1 of the photo -- and blur by depth; amount 0..1;
  *        the photo at full size, or fitted in size x size; also out.depth.png)
+ *   pzai_cli [-d ...] [-t size] --restore-faces yunet.mnn gfpgan.mnn photo out.jpg
+ *       (GFPGAN on each face; the photo at full size or fitted in size x size)
  *   pzai_cli [-d ...] --remove sam_enc.mnn sam_dec.mnn lama.mnn photo "x,y" out.jpg
  *       (select the subject at x,y -- 0..1 of the photo -- and remove it;
  *        also writes out.jpg.mask.png-like out.mask.pgm)
@@ -72,9 +74,53 @@ int main(int argc, char** argv) {
             clip = 5;
         } else if (!strcmp(argv[i], "--lensblur")) {
             clip = 6;
+        } else if (!strcmp(argv[i], "--restore-faces")) {
+            clip = 7;
         } else if (na < 64) {
             a[na++] = argv[i];
         }
+    }
+
+    if (clip == 7 && na >= 4) {
+        pz_ai* det, *gfp;
+        pz_image img = {0, 0, NULL};
+        pz_meta meta;
+        double t0;
+        int nf = 0;
+
+        if (pz_ai_open(a[0], device, -1, 0, &det) != 0 || pz_ai_open(a[1], device, -1, 0, &gfp) != 0) {
+            fprintf(stderr, "open: %s\n", pz_ai_error());
+            return 1;
+        }
+
+        if (pz_load(a[2], tile, tile, tile > 0 ? 0 : PZ_RAW_FULL, &img, &meta) != 0) {
+            fprintf(stderr, "cannot load %s\n", a[2]);
+            return 1;
+        }
+
+        for (int k = 0; k < 2; k++) {
+            pz_image c = {0, 0, NULL};
+            pz_copy(&img, &c);
+            t0 = now();
+
+            if (pz_ai_face_restore(det, gfp, &c, &nf) != 0) {
+                fprintf(stderr, "restore: %s\n", pz_ai_error());
+                return 1;
+            }
+
+            fprintf(stderr, "restore %d: %d faces in %dx%d, %.0f ms\n", k, nf, c.w, c.h, (now() - t0) * 1e3);
+
+            if (k == 1) {
+                pz_save_jpeg(a[3], &c, 92);
+            }
+
+            pz_free(&c);
+        }
+
+        pz_free(&img);
+        pz_ai_close(det);
+        pz_ai_close(gfp);
+        return 0;
     }
 
     if (clip == 5 && na >= 2) {

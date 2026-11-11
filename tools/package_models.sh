@@ -26,12 +26,14 @@ declare -A FILES=(
     [deblur]="nafnet_gopro_w32.mnn"
     [lensblur]="depth_anything_v2s.mnn"
     [upscale]="esrgan_x4v3.mnn"
+    [upscale-hq]="esrgan_x4plus.mnn"
+    [facerestore]="gfpgan_v14.mnn face_yunet.mnn"
     [remove]="mobilesam_enc.mnn mobilesam_dec2.mnn mobilesam_dec3.mnn mobilesam_dec4.mnn mobilesam_dec5.mnn mobilesam_dec6.mnn lama.mnn"
     [search]="clip_vision.mnn clip_text.mnn clip_vocab.json clip_merges.txt"
     [faces]="face_yunet.mnn face_sface.mnn"
     [captions]="smolvlm256m/config.json smolvlm256m/llm_config.json smolvlm256m/llm.mnn smolvlm256m/llm.mnn.weight smolvlm256m/visual.mnn smolvlm256m/visual.mnn.weight smolvlm256m/tokenizer.mtok smolvlm256m/embeddings_bf16.bin"
 )
-ALL=(denoise denoise-hq deblur lensblur upscale remove search faces captions)
+ALL=(denoise denoise-hq deblur lensblur upscale upscale-hq facerestore remove search faces captions)
 
 for b in "${@:-${ALL[@]}}"; do
     [[ -n "${FILES[$b]:-}" ]] || { echo "unknown bundle $b" >&2; exit 1; }

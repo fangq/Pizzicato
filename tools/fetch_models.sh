@@ -94,6 +94,28 @@ model_esrgan() { # super-resolution x4 (BSD-3, xinntao/Real-ESRGAN general-x4v3;
     convert "$SRC/esrgan/real_esrgan_general_x4v3-onnx-float/real_esrgan_general_x4v3.onnx" esrgan_x4v3.mnn
 }
 
+model_esrgan_plus() { # sharp super-resolution x4 (BSD-3, xinntao/Real-ESRGAN x4plus)
+    # Exported from the official release with tools/export_restore.py at
+    # 128 px tiles (512 px out). Needs torch + onnx: PZ_TORCH_PYTHON.
+    local py="${PZ_TORCH_PYTHON:-python3}" d="$SRC/esrgan_plus"
+    fetch "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth" \
+        "$d/RealESRGAN_x4plus.pth" 4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1
+    [[ -f "$d/esrgan_x4plus_t128.onnx" ]] ||
+        "$py" "$(dirname "$0")/export_restore.py" esrgan "$d/RealESRGAN_x4plus.pth" "$d/esrgan_x4plus_t128.onnx" 128
+    convert "$d/esrgan_x4plus_t128.onnx" esrgan_x4plus.mnn
+}
+
+model_gfpgan() { # face restoration (Apache-2.0, TencentARC/GFPGAN v1.4; trained on FFHQ, CC BY-NC-SA)
+    # Exported from the official release with tools/export_restore.py at
+    # 512 px. Needs torch + onnx: PZ_TORCH_PYTHON. Uses YuNet (model_faces).
+    local py="${PZ_TORCH_PYTHON:-python3}" d="$SRC/gfpgan"
+    fetch "https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth" \
+        "$d/GFPGANv1.4.pth" e2cd4703ab14f4d01fd1383a8a8b266f9a5833dacee8e6a79d3bf21a1b6be5ad
+    [[ -f "$d/gfpgan_v14.onnx" ]] ||
+        "$py" "$(dirname "$0")/export_restore.py" gfpgan "$d/GFPGANv1.4.pth" "$d/gfpgan_v14.onnx"
+    convert "$d/gfpgan_v14.onnx" gfpgan_v14.mnn
+}
+
 model_mobilesam() { # subject selection (Apache-2.0 MobileSAM; ONNX export by Acly, MIT)
     local u=$HF/Acly/MobileSAM/resolve/main
     fetch "$u/mobile_sam_image_encoder.onnx" "$SRC/mobilesam/mobile_sam_image_encoder.onnx" \
@@ -181,7 +203,7 @@ model_smolvlm() { # scene captions (Apache-2.0, HuggingFaceTB/SmolVLM-256M-Instr
     rm -rf "$out/onnx"
 }
 
-ALL=(nafnet scunet deblur depth esrgan mobilesam lama clip faces smolvlm)
+ALL=(nafnet scunet deblur depth esrgan esrgan_plus mobilesam lama clip faces gfpgan smolvlm)
 for m in "${@:-${ALL[@]}}"; do
     "model_$m"
 done

@@ -26,7 +26,7 @@ type
 
   TSliderKind = (skFill, skTilt, skTFill, skTHigh, skTShadow, skTTemp,
     skBright, skContrast,
-    skSharpen, skSat, skBoost, skSoft, skVignette, skDenoise, skDeblur, skLens);
+    skSharpen, skSat, skBoost, skSoft, skVignette, skDenoise, skDeblur, skLens, skFace);
 
   { TMainForm }
 
@@ -141,8 +141,10 @@ type
     PnlDenoise: TPanel;
     PnlDeblur: TPanel;
     PnlUpscale: TPanel;
-    RbSR2, RbSR4: TRadioButton;
+    RbSR2, RbSR4, RbSRFast, RbSRSharp: TRadioButton;
+    ChkSRFaces: TCheckBox;
     LblUpscale: TLabel;
+    PnlFace: TPanel;
     PnlLens: TPanel;
     LblLens: TLabel;
     ChkDenoiseHQ: TCheckBox;
@@ -173,7 +175,12 @@ type
     procedure UpscaleTileClick(Sender: TObject);
     procedure UpscaleOffClick(Sender: TObject);
     procedure UpscaleScaleClick(Sender: TObject);
-    procedure SetUpscale(AOn: Boolean; Scale: Integer);
+    procedure SetUpscale(AOn: Boolean; Scale: Integer; HQ: Boolean);
+    procedure UpscaleDetailClick(Sender: TObject);
+    procedure SRFacesClick(Sender: TObject);
+    procedure FaceTileClick(Sender: TObject);
+    procedure FaceOffClick(Sender: TObject);
+    procedure SetFaceRestore(AOn: Boolean; Strength: Double);
     procedure SetDeblur(AOn: Boolean; Amount: Double);
     procedure UpdateStarButton;
     procedure LensTileClick(Sender: TObject);
@@ -1073,6 +1080,9 @@ begin
   AddTile(P, 'Upscale', 'upscale',
     'Enlarge 2x or 4x with a neural network (GPU): for small photos and tight crops',
     86, 80, @UpscaleTileClick);
+  AddTile(P, 'Faces', 'facerestore',
+    'Restore faces with a neural network (GFPGAN): eyes, skin and hair of small or soft faces',
+    168, 80, @FaceTileClick);
 
   PnlRemove := TPanel.Create(Self);
   PnlRemove.Parent := TS;
@@ -1130,7 +1140,7 @@ begin
   PnlUpscale.Parent := TS;
   PnlUpscale.Align := alTop;
   PnlUpscale.Top := 1065;
-  PnlUpscale.Height := 104;
+  PnlUpscale.Height := 156;
   PnlUpscale.BevelOuter := bvNone;
   PnlUpscale.ParentColor := True;
   PnlUpscale.Visible := False;
@@ -1154,16 +1164,71 @@ begin
   RbSR4.OnClick := @UpscaleScaleClick;
   with AddButton(PnlUpscale, 'Remove', 150, 26, 94, @UpscaleOffClick, 'cancel') do
     Hint := 'Take the AI upscale off';
+  { the detail: its own panel, so its radio buttons are a group of their own }
+  P := TPanel.Create(Self);
+  P.Parent := PnlUpscale;
+  P.SetBounds(0, 54, 290, 26);
+  P.BevelOuter := bvNone;
+  P.ParentColor := True;
+  RbSRFast := TRadioButton.Create(Self);
+  RbSRFast.Parent := P;
+  RbSRFast.SetBounds(10, 1, 70, 24);
+  RbSRFast.Caption := 'Fast';
+  RbSRFast.Hint := 'Real-ESRGAN general-x4v3: quick, a little soft';
+  RbSRFast.ShowHint := True;
+  RbSRFast.Font.Color := clPzHeader;
+  RbSRFast.OnClick := @UpscaleDetailClick;
+  RbSRSharp := TRadioButton.Create(Self);
+  RbSRSharp.Parent := P;
+  RbSRSharp.SetBounds(80, 1, 140, 24);
+  RbSRSharp.Caption := 'Sharp detail';
+  RbSRSharp.Hint := 'Real-ESRGAN x4plus: crisper hair, fabric and edges, about 5x slower';
+  RbSRSharp.ShowHint := True;
+  RbSRSharp.Font.Color := clPzHeader;
+  RbSRSharp.OnClick := @UpscaleDetailClick;
+  ChkSRFaces := TCheckBox.Create(Self);
+  ChkSRFaces.Parent := PnlUpscale;
+  ChkSRFaces.SetBounds(10, 82, 200, 24);
+  ChkSRFaces.Caption := 'Restore faces';
+  ChkSRFaces.Hint :=
+    'GFPGAN on each face after the upscale (strength under the Faces tool)';
+  ChkSRFaces.ShowHint := True;
+  ChkSRFaces.Font.Color := clPzHeader;
+  ChkSRFaces.OnChange := @SRFacesClick;
   with TLabel.Create(Self) do
   begin
     Parent := PnlUpscale;
-    SetBounds(8, 60, 280, 40);
+    SetBounds(8, 110, 280, 40);
     AutoSize := False;
     WordWrap := True;
     Font.Color := clPzHeader;
     Font.Height := -11;
     Caption := Format('After the crop; shown here up to %d MP, always in the export.',
       [PZ_SR_PREVIEW_MP]);
+  end;
+
+  PnlFace := TPanel.Create(Self);
+  PnlFace.Parent := TS;
+  PnlFace.Align := alTop;
+  PnlFace.Top := 1067;
+  PnlFace.Height := 112;
+  PnlFace.BevelOuter := bvNone;
+  PnlFace.ParentColor := True;
+  PnlFace.Visible := False;
+  Y := 4;
+  AddSlider(PnlFace, 'AI Face Restore strength', 0, 100, skFace, Y);
+  with AddButton(PnlFace, 'Remove', 150, Y - 2, 94, @FaceOffClick, 'cancel') do
+    Hint := 'Take the face restore off';
+  with TLabel.Create(Self) do
+  begin
+    Parent := PnlFace;
+    SetBounds(8, Y + 32, 280, 40);
+    AutoSize := False;
+    WordWrap := True;
+    Font.Color := clPzHeader;
+    Font.Height := -11;
+    Caption :=
+      'It redraws faces from a model of faces: check that they still look like themselves.';
   end;
 
   PnlLens := TPanel.Create(Self);
@@ -2026,7 +2091,7 @@ begin
   begin
     { the fitted view too when AI deblur waits for the full resolution }
     if (Lvl < 3) or Viewer.Zoom100 or DeblurOf(Cur.Filters, f) or
-      (Pos('pzsr', Cur.Filters) > 0) then
+      (Pos('pzsr', Cur.Filters) > 0) or (Pos('pzface', Cur.Filters) > 0) then
       RenderCurrent;
   end;
 end;
@@ -2157,7 +2222,10 @@ var
   LX, LY: Double;
   Chain: TPzChain;
   SRScale: Integer;
-  GeoDone, SRDone, SRShow: Boolean;
+  GeoDone, SRDone, SRShow, FaceOn: Boolean;
+  FStr: Double;
+  SRK: TPzAIKind;
+  GKey, FaceInfo: string;
   SRW, SRH: Integer;
 begin
   if Cur = nil then
@@ -2186,7 +2254,12 @@ begin
   SRShow := UpscaleOf(Cur.Filters, SRScale) and not FRemoveMode and
     (Cur.W * Double(Cur.H) * Sqr(ChainZoomFactor(ParseChain(Cur.Filters))) <=
     PZ_SR_PREVIEW_MP * 1e6 * 1.1);
-  if (E.Level = 2) and (DeblurOf(Cur.Filters, DAmt) or SRShow) then
+  { and face restore: faces need every pixel there is }
+  FaceOn := FaceRestoreOf(Cur.Filters, FStr) and not FRemoveMode;
+  SRK := akUpscale;
+  if UpscaleHQOf(Cur.Filters) then
+    SRK := akUpscaleHQ;
+  if (E.Level = 2) and (DeblurOf(Cur.Filters, DAmt) or SRShow or FaceOn) then
   begin
     A := CacheFind(Cur, 3);
     if A = nil then
@@ -2265,26 +2338,29 @@ begin
   SRDone := False;
   if UpscaleOf(Cur.Filters, SRScale) and not SRShow and not FRemoveMode then
     FAIMsg := FAIMsg + Format('  ·  AI upscale %dx: in the export (crop to %d MP ' +
-      'or less to see it here)', [SRScale, PZ_SR_PREVIEW_MP])
-  else if Ready and SRShow then
+      'or less to see it here)', [SRScale, PZ_SR_PREVIEW_MP]);
+  FaceInfo := '';
+  if Ready and (SRShow or FaceOn) then
   begin
     if A.Level < 3 then
     begin
-      FAIMsg := FAIMsg + '  ·  AI upscale: decoding the full resolution…';
+      FAIMsg := FAIMsg + '  ·  AI: decoding the full resolution…';
       FAIBusy := True;
     end
     else
     begin
       RenderGeometry(Img, Chain);
       GeoDone := True;
-      if Img.w * Double(Img.h) > PZ_SR_PREVIEW_MP * 1e6 then
+      GKey := Pre + '|g' + GeometryKey(Chain);
+      if not SRShow then
+      { face restore only }
+      else if Img.w * Double(Img.h) > PZ_SR_PREVIEW_MP * 1e6 then
         FAIMsg := FAIMsg + Format('  ·  AI upscale %dx: on export only ' +
           '(%.1f MP; crop to %d MP or less to see it here)',
           [SRScale, Img.w * Double(Img.h) / 1e6, PZ_SR_PREVIEW_MP])
       else
       begin
-        DJob := AIGet(akUpscale, AIKey(Cur, akUpscale, A.Img.w, A.Img.h) +
-          Pre + '|g' + GeometryKey(Chain), Img);
+        DJob := AIGet(SRK, AIKey(Cur, SRK, A.Img.w, A.Img.h) + GKey, Img);
         if DJob <> nil then
         begin
           pz_free(@Img);
@@ -2296,6 +2372,25 @@ begin
           SRDone := True;
           SRW := Img.w;
           SRH := Img.h;
+        end;
+      end;
+      { the faces: of the upscaled image when there is one; until that is
+        in, they wait (they are restored once, on the result) }
+      if FaceOn and (SRDone or not SRShow or (Img.w * Double(Img.h) >
+        PZ_SR_PREVIEW_MP * 1e6)) then
+      begin
+        if SRDone then
+          GKey := GKey + Format('|s%d%s',
+            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
+        DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
+          GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
+        if DJob <> nil then
+        begin
+          PzMix(Img, DJob.Img, FStr);
+          if DJob.FromCache then
+            FaceInfo := ' · faces restored'
+          else
+            FaceInfo := Format(' · %d face(s) restored', [DJob.Faces]);
         end;
       end;
     end;
@@ -2380,6 +2475,7 @@ begin
     Info := StringReplace(Info, 'screen size', 'full resolution', []);
   if SRDone then
     Info := Info + Format(' · AI upscale %dx to %dx%d', [SRScale, SRW, SRH]);
+  Info := Info + FaceInfo;
   FBaseInfo := Format('%dx%d  %s  ·  %s  ·  render %.0f ms',
     [Cur.W, Cur.H, Cur.Camera, Info, FLastRenderMs]);
   SetViewerInfo;
@@ -2603,7 +2699,7 @@ end;
 
 { the upscale step goes last: RenderCurrent and export run it after the
   crops and straightening, before the other edits }
-procedure TMainForm.SetUpscale(AOn: Boolean; Scale: Integer);
+procedure TMainForm.SetUpscale(AOn: Boolean; Scale: Integer; HQ: Boolean);
 var
   C: TPzChain;
   i, k: Integer;
@@ -2620,7 +2716,7 @@ begin
       SetLength(C, Length(C) - 1);
     end;
   if AOn then
-    ChainAppend(C, MakeFilter('pzsr', [IntToStr(Scale)]));
+    ChainAppend(C, MakeFilter('pzsr', [IntToStr(Scale), IntToStr(Ord(HQ))]));
   Cur.Filters := ChainToString(C);
   EditsChanged(Cur);
   LoadSlidersFromChain;
@@ -2636,14 +2732,94 @@ begin
   if not PzAIReady(akUpscale, Why) and not GetModel('upscale', 'AI Upscale', Why) then
     Exit;
   if not UpscaleOf(Cur.Filters, S) then
-    SetUpscale(True, 2)
+    SetUpscale(True, 2, False)
   else
     LoadSlidersFromChain;
 end;
 
 procedure TMainForm.UpscaleOffClick(Sender: TObject);
 begin
-  SetUpscale(False, 0);
+  SetUpscale(False, 0, False);
+end;
+
+procedure TMainForm.UpscaleDetailClick(Sender: TObject);
+var
+  S: Integer;
+  Why: string;
+begin
+  if FUpdatingUI or (Cur = nil) or not UpscaleOf(Cur.Filters, S) then
+    Exit;
+  if RbSRSharp.Checked = UpscaleHQOf(Cur.Filters) then
+    Exit;
+  if RbSRSharp.Checked and not PzAIReady(akUpscaleHQ, Why) and not
+    GetModel('upscale-hq', 'AI Upscale, sharp detail', Why) then
+  begin
+    LoadSlidersFromChain;
+    Exit;
+  end;
+  SetUpscale(True, S, RbSRSharp.Checked);
+end;
+
+procedure TMainForm.SRFacesClick(Sender: TObject);
+var
+  A: Double;
+begin
+  if FUpdatingUI or (Cur = nil) then
+    Exit;
+  if ChkSRFaces.Checked = FaceRestoreOf(Cur.Filters, A) then
+    Exit;
+  if ChkSRFaces.Checked then
+    FaceTileClick(nil)
+  else
+    SetFaceRestore(False, 0);
+  LoadSlidersFromChain;
+end;
+
+procedure TMainForm.SetFaceRestore(AOn: Boolean; Strength: Double);
+var
+  C: TPzChain;
+  i, k: Integer;
+begin
+  if Cur = nil then
+    Exit;
+  Cur.Folder.EnsureIni;
+  C := ParseChain(Cur.Filters);
+  for i := High(C) downto 0 do
+    if C[i].Name = 'pzface' then
+    begin
+      for k := i to High(C) - 1 do
+        C[k] := C[k + 1];
+      SetLength(C, Length(C) - 1);
+    end;
+  if AOn then
+    ChainAppend(C, MakeFilter('pzface', [FmtF(Strength)]));
+  Cur.Filters := ChainToString(C);
+  EditsChanged(Cur);
+  LoadSlidersFromChain;
+end;
+
+procedure TMainForm.FaceTileClick(Sender: TObject);
+var
+  Why: string;
+  A: Double;
+begin
+  if Cur = nil then
+    Exit;
+  if not PzAIReady(akFaceRestore, Why) and not GetModel('facerestore',
+    'AI Face Restore', Why) then
+  begin
+    LoadSlidersFromChain;
+    Exit;
+  end;
+  if not FaceRestoreOf(Cur.Filters, A) then
+    SetFaceRestore(True, 0.8)
+  else
+    LoadSlidersFromChain;
+end;
+
+procedure TMainForm.FaceOffClick(Sender: TObject);
+begin
+  SetFaceRestore(False, 0);
 end;
 
 procedure TMainForm.UpscaleScaleClick(Sender: TObject);
@@ -2655,7 +2831,7 @@ begin
   Want := IfThen(RbSR4.Checked, 4, 2);
   { the radio buttons also change when the panel is loaded: only a real change }
   if (Cur <> nil) and UpscaleOf(Cur.Filters, S) and (S <> Want) then
-    SetUpscale(True, Want);
+    SetUpscale(True, Want, UpscaleHQOf(Cur.Filters));
 end;
 
 { the lens blur step goes after the other AI steps (denoise, deblur,
@@ -3030,7 +3206,16 @@ begin
         LblUpscale.Caption := Format('AI Upscale %dx', [SR]);
         RbSR2.Checked := SR = 2;
         RbSR4.Checked := SR = 4;
+        RbSRSharp.Checked := UpscaleHQOf(Cur.Filters);
+        RbSRFast.Checked := not RbSRSharp.Checked;
+        ChkSRFaces.Checked := FaceRestoreOf(Cur.Filters, DA);
       end;
+    end;
+    if PnlFace <> nil then
+    begin
+      PnlFace.Visible := (Cur <> nil) and FaceRestoreOf(Cur.Filters, DA);
+      if PnlFace.Visible then
+        T[skFace] := Round(DA * 100);
     end;
     if PnlLens <> nil then
     begin
@@ -3201,6 +3386,15 @@ begin
     skLens: if LensBlurOf(Cur.Filters, LX, LY, A) and
         (Round(A * 100) = Sliders[K].Position) then
         Exit;
+    skFace: if FaceRestoreOf(Cur.Filters, A) and (Round(A * 100) =
+        Sliders[K].Position) then
+        Exit;
+  end;
+  if K = skFace then
+  begin
+    { a blend too: the faces are restored once }
+    SetFaceRestore(True, Sliders[skFace].Position / 100);
+    Exit;
   end;
   if K = skDenoise then
   begin
@@ -3223,7 +3417,7 @@ begin
     shows what the new last step contains }
   FUpdatingUI := True;
   for Other := Low(TSliderKind) to High(TSliderKind) do
-    if (Other <> K) and not (Other in [skDenoise, skDeblur, skLens]) then
+    if (Other <> K) and not (Other in [skDenoise, skDeblur, skLens, skFace]) then
       case K of
         skTFill, skTHigh, skTShadow, skTTemp:
           if not (Other in [skTFill, skTHigh, skTShadow, skTTemp]) then
@@ -3512,9 +3706,10 @@ end;
 function ExportImage(const Path, Edits: string; Rot, Flags, Scale: Integer;
   const Dest: string; out W, H: Integer): Boolean;
 var
-  Img: Tpz_image;
+  Img, F: Tpz_image;
   M: Tpz_meta;
-  S: Integer;
+  S, NF: Integer;
+  FS: Double;
 begin
   Result := False;
   W := 0;
@@ -3526,10 +3721,20 @@ begin
     PzAIApplyChain(Img, Edits, Path, nil);
     { the photo's own AI upscale goes after its crops, before its other
       edits; a larger one asked for in the export dialog wins }
-    if UpscaleOf(Edits, S) then
+    if UpscaleOf(Edits, S) or FaceRestoreOf(Edits, FS) then
     begin
       RenderGeometry(Img, ParseChain(Edits));
-      PzUpscale(Img, Max(S, Scale));
+      if not UpscaleOf(Edits, S) then
+        S := 1;
+      if Max(S, Scale) > 1 then
+        PzUpscale(Img, Max(S, Scale), nil, 250, UpscaleHQOf(Edits));
+      if FaceRestoreOf(Edits, FS) then
+      begin
+        PzInit(F);
+        if (pz_copy(@Img, @F) = 0) and (PzAIFaceRestore(F, NF) = 0) then
+          PzMix(Img, F, FS);
+        pz_free(@F);
+      end;
       RenderChain(Img, ParseChain(Edits), Rot, True);
     end
     else
@@ -5045,6 +5250,7 @@ const
   MT_LENS = 22;
   MT_REMOVE = 23;
   MT_UPSCALE = 24;
+  MT_FACES = 25;
   MT_EFFECT = 100;
 
 procedure TMainForm.BuildMainMenu;
@@ -5167,6 +5373,7 @@ begin
   Item(M, 'Lens Blur', 'lensblur', @MenuToolClick, MT_LENS);
   Item(M, 'Remove a Person or Thing', 'remove', @MenuToolClick, MT_REMOVE);
   Item(M, 'Upscale', 'upscale', @MenuToolClick, MT_UPSCALE);
+  Item(M, 'Restore Faces', 'facerestore', @MenuToolClick, MT_FACES);
   Sep(M);
   Item(M, 'Find Faces', 'people', @MFacesClick);
   Item(M, 'Describe Scene', 'search', @MDescribeClick);
@@ -5263,13 +5470,14 @@ begin
       Pages.ActivePage := TabTuning;
       PickClick(nil);
     end;
-    MT_DENOISE, MT_DEBLUR, MT_LENS, MT_REMOVE, MT_UPSCALE: begin
+    MT_DENOISE, MT_DEBLUR, MT_LENS, MT_REMOVE, MT_UPSCALE, MT_FACES: begin
       Pages.ActivePage := TabAI;
       case T of
         MT_DENOISE: DenoiseTileClick(nil);
         MT_DEBLUR: DeblurTileClick(nil);
         MT_LENS: LensTileClick(nil);
         MT_UPSCALE: UpscaleTileClick(nil);
+        MT_FACES: FaceTileClick(nil);
         else
           RemoveTileClick(nil);
       end;

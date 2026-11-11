@@ -1378,6 +1378,208 @@ extern "C" int pz_ai_face_embed(pz_ai* h, const pz_image* img, const pz_face* f,
     return run_embed(h, emb);
 }
 
+/* ---------------- face restoration (GFPGAN) ---------------- */
+
+/* the similarity q = [a -b; b a] (p - m) + t taking 5 landmarks onto a
+ * template, least squares (Umeyama without reflection) */
+static bool sim5(const float* lm, const float* T, double& a, double& b, double& mx, double& my,
+                 double& tx, double& ty) {
+    mx = my = tx = ty = 0;
+
+    for (int i = 0; i < 5; i++) {
+        mx += lm[2 * i];
+        my += lm[2 * i + 1];
+        tx += T[2 * i];
+        ty += T[2 * i + 1];
+    }
+
+    mx /= 5;
+    my /= 5;
+    tx /= 5;
+    ty /= 5;
+    double sxx = 0;
+    a = b = 0;
+
+    for (int i = 0; i < 5; i++) {
+        double px = lm[2 * i] - mx, py = lm[2 * i + 1] - my;
+        double qx = T[2 * i] - tx, qy = T[2 * i + 1] - ty;
+        sxx += px * px + py * py;
+        a += px * qx + py * qy;
+        b += px * qy - py * qx;
+    }
+
+    if (sxx <= 0) {
+        return false;
+    }
+
+    a /= sxx;
+    b /= sxx;
+    return a * a + b * b > 0;
+}
+
+static inline void bilinear(const pz_image* img, double sx, double sy, const double* fill, double* out) {
+    int x0 = (int)std::floor(sx), y0 = (int)std::floor(sy);
+    double fx = sx - x0, fy = sy - y0;
+    out[0] = out[1] = out[2] = 0;
+
+    for (int k = 0; k < 4; k++) {
+        int xx = x0 + (k & 1), yy = y0 + (k >> 1);
+        double w = ((k & 1) ? fx : 1 - fx) * ((k >> 1) ? fy : 1 - fy);
+
+        if (xx >= 0 && yy >= 0 && xx < img->w && yy < img->h) {
+            uint32_t p = img->px[(size_t)yy * img->w + xx];
+            out[0] += w * ((p >> 16) & 255);
+            out[1] += w * ((p >> 8) & 255);
+            out[2] += w * (p & 255);
+        } else {
+            out[0] += w * fill[0];
+            out[1] += w * fill[1];
+            out[2] += w * fill[2];
+        }
+    }
+}
+
+extern "C" int pz_ai_face_restore(pz_ai* det, pz_ai* gfp, pz_image* img, int* nfaces) {
+    g_err.clear();
+
+    if (nfaces) {
+        *nfaces = 0;
+    }
+
+    if (!det || !gfp || !img || !img->px || img->w < 16 || img->h < 16) {
+        return fail("no image");
+    }
+
+    /* the faces: the detector sees the photo's long edge at up to 1280 px */
+    std::vector<pz_face> fs(64);
+    int big = std::max(img->w, img->h);
+    int n = pz_ai_faces(det, img, std::min(1280, std::max(320, big)), 0.6f, fs.data(), (int)fs.size());
+
+    if (n < 0) {
+        return -1;
+    }
+
+    if (shape_input(gfp, {1, 3, 512, 512}) != 0) {
+        return -1;
+    }
+
+    /* FFHQ's 5 landmarks in GFPGAN's 512 px face (facexlib's template) */
+    static const float T[10] = {192.98138f, 239.94708f, 318.90277f, 240.1936f, 256.63416f, 314.01935f,
+                                201.26117f, 371.41043f, 313.08905f, 371.15118f
+                               };
+    static const double gray[3] = {132, 133, 135}; /* facexlib's border, RGB */
+    const size_t pl = 512 * 512;
+    int done = 0;
+
+    for (int f = 0; f < n; f++) {
+        const float* lm = fs[f].lm;
+        double eye = std::hypot(lm[2] - lm[0], lm[3] - lm[1]);
+
+        /* too small to say anything about (facexlib skips under 5 px) */
+        if (eye < 8) {
+            continue;
+        }
+
+        double a, b, mx, my, tx, ty;
+
+        if (!sim5(lm, T, a, b, mx, my, tx, ty)) {
+            continue;
+        }
+
+        const double d = a * a + b * b;
+        float* in = gfp->hin->host<float>();
+
+        /* the aligned face, RGB in -1..1 */
+        for (int y = 0; y < 512; y++) {
+            for (int x = 0; x < 512; x++) {
+                double qx = x - tx, qy = y - ty, c[3];
+                bilinear(img, (a * qx + b * qy) / d + mx, (-b * qx + a * qy) / d + my, gray, c);
+
+                for (int k = 0; k < 3; k++) {
+                    in[k * pl + (size_t)y * 512 + x] = (float)(c[k] / 127.5 - 1.0);
+                }
+            }
+        }
+
+        if (forward(gfp) != 0) {
+            return -1;
+        }
+
+        /* the restored face back to 0..255, as an image to sample */
+        const float* o = gfp->hout->host<float>();
+        pz_image R = {0, 0, NULL};
+
+        if (pz_alloc(&R, 512, 512) != 0) {
+            return fail("out of memory");
+        }
+
+        for (size_t i = 0; i < pl; i++) {
+            int c[3];
+
+            for (int k = 0; k < 3; k++) {
+                float v = (o[k * pl + i] + 1.f) * 127.5f;
+                c[k] = v <= 0 ? 0 : v >= 255 ? 255 : (int)lrintf(v);
+            }
+
+            R.px[i] = 0xFF000000u | ((uint32_t)c[0] << 16) | ((uint32_t)c[1] << 8) | (uint32_t)c[2];
+        }
+
+        /* paste it back over the face's square, faded in over its outer
+         * tenth (facexlib erodes and blurs by about 1/20 of the face) */
+        double cx[4] = {0, 511, 0, 511}, cy[4] = {0, 0, 511, 511};
+        double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+
+        for (int k = 0; k < 4; k++) {
+            double qx = cx[k] - tx, qy = cy[k] - ty;
+            double px = (a * qx + b * qy) / d + mx, py = (-b * qx + a * qy) / d + my;
+            x0 = std::min(x0, px);
+            x1 = std::max(x1, px);
+            y0 = std::min(y0, py);
+            y1 = std::max(y1, py);
+        }
+
+        int X0 = std::max(0, (int)std::floor(x0)), X1 = std::min(img->w - 1, (int)std::ceil(x1));
+        int Y0 = std::max(0, (int)std::floor(y0)), Y1 = std::min(img->h - 1, (int)std::ceil(y1));
+        const double fade = 512 / 10.0, edge = 6;
+
+        for (int y = Y0; y <= Y1; y++) {
+            for (int x = X0; x <= X1; x++) {
+                double px = x - mx, py = y - my;
+                double qx = a * px - b * py + tx, qy = b * px + a * py + ty;
+                double m = std::min(std::min(qx, qy), std::min(511 - qx, 511 - qy)) - edge;
+
+                if (m <= 0) {
+                    continue;
+                }
+
+                double al = m >= fade ? 1.0 : m / fade;
+                al = al * al * (3 - 2 * al);
+                double c[3];
+                bilinear(&R, qx, qy, gray, c);
+                uint32_t& p = img->px[(size_t)y * img->w + x];
+                double o3[3] = {(double)((p >> 16) & 255), (double)((p >> 8) & 255), (double)(p & 255)};
+                int v[3];
+
+                for (int k = 0; k < 3; k++) {
+                    double t = o3[k] + (c[k] - o3[k]) * al;
+                    v[k] = t <= 0 ? 0 : t >= 255 ? 255 : (int)lrint(t);
+                }
+
+                p = (p & 0xFF000000u) | ((uint32_t)v[0] << 16) | ((uint32_t)v[1] << 8) | (uint32_t)v[2];
+            }
+        }
+
+        pz_free(&R);
+        done++;
+    }
+
+    if (nfaces) {
+        *nfaces = done;
+    }
+
+    return 0;
+}
+
 /* ---------------- depth ---------------- */
 
 extern "C" int pz_ai_depth(pz_ai* h, const pz_image* img, int ow, int oh, pz_image* out) {

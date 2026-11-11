@@ -56,14 +56,15 @@ type
     function Cancelled: Boolean;
   end;
 
-  TPzAIKind = (akDenoise, akDenoiseHQ, akUpscale, akRemove, akDeblur, akDepth);
+  TPzAIKind = (akDenoise, akDenoiseHQ, akUpscale, akRemove, akDeblur, akDepth,
+    akUpscaleHQ, akFaceRestore);
 
   TPzAIProgressEvent = procedure(Done, Total: Integer) of object;
 
 const
   PZ_AI_NAMES: array[TPzAIKind] of string =
     ('AI denoise', 'AI denoise (HQ)', 'AI upscale',
-    'AI remove', 'AI deblur', 'AI lens blur');
+    'AI remove', 'AI deblur', 'AI lens blur', 'AI upscale (sharp)', 'AI face restore');
 
 { built with MNN }
 function PzAIAvailable: Boolean;
@@ -89,6 +90,14 @@ function DeblurOf(const Filters: string; out Amount: Double): Boolean;
 { the chain's AI upscale step (pzsr=1,<2|4>;): after the crops and
   straightening, before the other edits }
 function UpscaleOf(const Filters: string; out Scale: Integer): Boolean;
+{ ... and its detail: 1 = sharp (Real-ESRGAN x4plus), 0 = fast (general-x4v3) }
+function UpscaleHQOf(const Filters: string): Boolean;
+{ the chain's AI face restore step (pzface=1,<strength>;): after the
+  upscale, before the other edits }
+function FaceRestoreOf(const Filters: string; out Strength: Double): Boolean;
+{ restore the faces of Img in this thread (GFPGAN); Faces gets how many.
+  Returns 0, <0 error. }
+function PzAIFaceRestore(var Img: Tpz_image; out Faces: Integer): Integer;
 { the chain's AI lens blur step (pzlensblur=1,<x>,<y>,<amount>;), after the
   other AI steps: focus at x, y (0..1 of the upright camera image) }
 function LensBlurOf(const Filters: string; out X, Y, Amount: Double): Boolean;
@@ -99,7 +108,7 @@ function PzAIDepth(var Img: Tpz_image): Integer;
   result down). Outputs are capped at MaxMP megapixels: a larger request is
   scaled down first. Returns 0, 1 cancelled, <0 error. }
 function PzUpscale(var Img: Tpz_image; Scale: Integer; Cancel: PInteger = nil;
-  MaxMP: Double = 250): Integer;
+  MaxMP: Double = 250; HQ: Boolean = False): Integer;
 { apply a chain's AI steps to a full image in this thread (export);
   PhotoPath finds the removal masks }
 procedure PzAIApplyChain(var Img: Tpz_image; const Filters, PhotoPath: string;
@@ -142,6 +151,7 @@ type
     Tag: Pointer;       // the photo
     Img: Tpz_image;     // input; the result when OK
     MaskFile: string;   // akRemove: the mask
+    Faces: Integer;     // akFaceRestore: how many were restored
     OK: Boolean;
     Cancel: Integer;    // set to 1 to stop it between tiles
     Error: string;
@@ -192,12 +202,15 @@ uses
 
 const
   MODEL_FILES: array[TPzAIKind] of string = ('nafnet_sidd.mnn', 'scunet_real.mnn',
-    'esrgan_x4v3.mnn', 'lama.mnn', 'nafnet_gopro_w32.mnn', 'depth_anything_v2s.mnn');
+    'esrgan_x4v3.mnn', 'lama.mnn', 'nafnet_gopro_w32.mnn', 'depth_anything_v2s.mnn',
+    'esrgan_x4plus.mnn', 'gfpgan_v14.mnn');
+  { face restore also needs the People detector }
+  FACE_DET_FILE = 'face_yunet.mnn';
   { overlap between tiles, in input pixels }
-  MODEL_OVERLAP: array[TPzAIKind] of Integer = (32, 32, 8, 0, 64, 0);
+  MODEL_OVERLAP: array[TPzAIKind] of Integer = (32, 32, 8, 0, 64, 0, 8, 0);
   { 0: the model's own size; the deblur model is exported at 512 px (at 256
     it has too little context for a large shake and makes ghost edges) }
-  MODEL_TILE: array[TPzAIKind] of Integer = (0, 256, 0, -1, 0, -1);
+  MODEL_TILE: array[TPzAIKind] of Integer = (0, 256, 0, -1, 0, -1, 0, -1);
 
 { TPzWorkList }
 
@@ -278,6 +291,7 @@ end;
 
 threadvar
   THandles: array[TPzAIKind] of Ppz_ai;
+  TFaceDet: Ppz_ai;  // face restore's YuNet
   TLastError: string;
 
 type
@@ -312,7 +326,10 @@ begin
     Why := 'This Pizzicato was built without AI support (make AI=1).'
   else if not FileExists(PzAIModelFile(K)) then
     Why := Format('The model %s is not installed in %s.' + LineEnding +
-      'Download it with AI Models... (top bar).', [MODEL_FILES[K], PzAIModelDir]);
+      'Download it with AI Models... (top bar).', [MODEL_FILES[K], PzAIModelDir])
+  else if (K = akFaceRestore) and not FileExists(PzAIModelDir + '/' + FACE_DET_FILE) then
+    Why := Format('The model %s is not installed in %s.' + LineEnding +
+      'Download it with AI Models... (top bar).', [FACE_DET_FILE, PzAIModelDir]);
   Result := Why = '';
 end;
 
@@ -391,6 +408,11 @@ begin
       pz_ai_close(THandles[K]);
       THandles[K] := nil;
     end;
+  if TFaceDet <> nil then
+  begin
+    pz_ai_close(TFaceDet);
+    TFaceDet := nil;
+  end;
 end;
 
 procedure PzMix(var Img: Tpz_image; const Other: Tpz_image; Amount: Double);
@@ -478,6 +500,38 @@ begin
     end;
 end;
 
+function UpscaleHQOf(const Filters: string): Boolean;
+var
+  C: TPzChain;
+  i: Integer;
+begin
+  Result := False;
+  if Pos('pzsr', Filters) = 0 then
+    Exit;
+  C := ParseChain(Filters);
+  for i := 0 to High(C) do
+    if C[i].Name = 'pzsr' then
+      Exit(Round(FArg(C[i], 1, 0)) = 1);
+end;
+
+function FaceRestoreOf(const Filters: string; out Strength: Double): Boolean;
+var
+  C: TPzChain;
+  i: Integer;
+begin
+  Strength := 0;
+  Result := False;
+  if Pos('pzface', Filters) = 0 then
+    Exit;
+  C := ParseChain(Filters);
+  for i := 0 to High(C) do
+    if C[i].Name = 'pzface' then
+    begin
+      Strength := FArg(C[i], 0, 0.8);
+      Exit(True);
+    end;
+end;
+
 function LensBlurOf(const Filters: string; out X, Y, Amount: Double): Boolean;
 var
   C: TPzChain;
@@ -504,7 +558,7 @@ begin
 end;
 
 function PzUpscale(var Img: Tpz_image; Scale: Integer; Cancel: PInteger;
-  MaxMP: Double): Integer;
+  MaxMP: Double; HQ: Boolean): Integer;
 var
   TW, TH: Integer;
   f: Double;
@@ -531,7 +585,10 @@ begin
       TH := Round(TH * f);
     end;
   end;
-  Result := PzAIRun(akUpscale, Img, Cancel);
+  if HQ then
+    Result := PzAIRun(akUpscaleHQ, Img, Cancel)
+  else
+    Result := PzAIRun(akUpscale, Img, Cancel);
   if (Result = 0) and ((Img.w <> TW) or (Img.h <> TH)) then
   begin
     PzInit(T);
@@ -676,6 +733,41 @@ end;
 
 function pz_ai_depth(h: Ppz_ai; img: Ppz_image; ow, oh: cint; out_: Ppz_image): cint;
   cdecl; external;
+function pz_ai_face_restore(det, gfp: Ppz_ai; img: Ppz_image; nfaces: PInteger): cint;
+  cdecl; external;
+
+function PzAIFaceRestore(var Img: Tpz_image; out Faces: Integer): Integer;
+var
+  Why: string;
+  n: cint;
+begin
+  TLastError := '';
+  Faces := 0;
+  if not PzAIReady(akFaceRestore, Why) then
+  begin
+    TLastError := Why;
+    Exit(-1);
+  end;
+  if TFaceDet = nil then
+    if pz_ai_open(PAnsiChar(PzAIModelDir + '/' + FACE_DET_FILE),
+      PZ_AI_OPENCL, -1, 0, @TFaceDet) <> 0 then
+    begin
+      TLastError := StrPas(pz_ai_error);
+      Exit(-1);
+    end;
+  if THandles[akFaceRestore] = nil then
+    if pz_ai_open(PAnsiChar(PzAIModelFile(akFaceRestore)), PZ_AI_OPENCL,
+      -1, 0, @THandles[akFaceRestore]) <> 0 then
+    begin
+      TLastError := StrPas(pz_ai_error);
+      Exit(-1);
+    end;
+  n := 0;
+  Result := pz_ai_face_restore(TFaceDet, THandles[akFaceRestore], @Img, @n);
+  Faces := n;
+  if Result <> 0 then
+    TLastError := StrPas(pz_ai_error);
+end;
 
 function PzAIDepth(var Img: Tpz_image): Integer;
 var
@@ -963,6 +1055,8 @@ begin
       FProgTag := J.Tag;
       if J.Kind = akRemove then
         rc := PzAIInpaint(J.Img, J.MaskFile)
+      else if J.Kind = akFaceRestore then
+        rc := PzAIFaceRestore(J.Img, J.Faces)
       else if J.Kind = akDepth then
         rc := PzAIDepth(J.Img)
       else

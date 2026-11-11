@@ -83,6 +83,11 @@ int  pz_ai_faces(pz_ai* det, const pz_image* img, int size, float thresh, pz_fac
 /* a face's 128-d identity embedding (L2-normalised; same person: cos > ~0.36) */
 int  pz_ai_face_embed(pz_ai* rec, const pz_image* img, const pz_face* f, float* emb);
 
+/* restore the faces in img (GFPGAN v1.4 at 512 px, faces found by YuNet
+ * det): each is aligned to FFHQ's 5 landmarks, restored, and pasted back
+ * with a soft edge. nfaces, when given, gets how many were restored. */
+int  pz_ai_face_restore(pz_ai* det, pz_ai* gfp, pz_image* img, int* nfaces);
+
 /* ---- subject masks (MobileSAM) and object removal (LaMa) ---- */
 #define PZ_SAM_EMB (256 * 64 * 64)
 /* MobileSAM image encoder: img's long edge goes to 1024; emb gets
