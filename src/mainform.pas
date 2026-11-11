@@ -139,6 +139,9 @@ type
     FAIFracTag: Pointer;
     PnlDenoise: TPanel;
     PnlDeblur: TPanel;
+    PnlUpscale: TPanel;
+    RbSR2, RbSR4: TRadioButton;
+    LblUpscale: TLabel;
     PnlLens: TPanel;
     LblLens: TLabel;
     ChkDenoiseHQ: TCheckBox;
@@ -166,6 +169,10 @@ type
     procedure SetDenoise(AOn: Boolean; Amount: Double; HQ: Boolean);
     procedure DeblurTileClick(Sender: TObject);
     procedure DeblurOffClick(Sender: TObject);
+    procedure UpscaleTileClick(Sender: TObject);
+    procedure UpscaleOffClick(Sender: TObject);
+    procedure UpscaleScaleClick(Sender: TObject);
+    procedure SetUpscale(AOn: Boolean; Scale: Integer);
     procedure SetDeblur(AOn: Boolean; Amount: Double);
     procedure UpdateStarButton;
     procedure LensTileClick(Sender: TObject);
@@ -405,6 +412,8 @@ var
 implementation
 
 const
+  { AI upscale is shown in the editor up to this size (cropped), in MP }
+  PZ_SR_PREVIEW_MP = 3;
   BC_VISIBLE = 1;
   BC_VIEWFULL = 2;
   BC_SCANDONE = 3;
@@ -1006,6 +1015,9 @@ begin
     168, 4, @LensTileClick);
   AddTile(P, 'Remove', 'remove', 'Remove a person or a thing: click it, then Remove',
     4, 80, @RemoveTileClick);
+  AddTile(P, 'Upscale', 'upscale',
+    'Enlarge 2x or 4x with a neural network (GPU): for small photos and tight crops',
+    86, 80, @UpscaleTileClick);
 
   PnlRemove := TPanel.Create(Self);
   PnlRemove.Parent := TS;
@@ -1058,6 +1070,46 @@ begin
   AddSlider(PnlDeblur, 'AI Deblur strength', 0, 100, skDeblur, Y);
   with AddButton(PnlDeblur, 'Remove', 150, Y - 2, 94, @DeblurOffClick, 'cancel') do
     Hint := 'Take the AI deblur off';
+
+  PnlUpscale := TPanel.Create(Self);
+  PnlUpscale.Parent := TS;
+  PnlUpscale.Align := alTop;
+  PnlUpscale.Top := 1065;
+  PnlUpscale.Height := 104;
+  PnlUpscale.BevelOuter := bvNone;
+  PnlUpscale.ParentColor := True;
+  PnlUpscale.Visible := False;
+  LblUpscale := TLabel.Create(Self);
+  LblUpscale.Parent := PnlUpscale;
+  LblUpscale.SetBounds(8, 4, 280, 20);
+  LblUpscale.AutoSize := False;
+  LblUpscale.Font.Color := clPzHeader;
+  LblUpscale.Caption := 'AI Upscale';
+  RbSR2 := TRadioButton.Create(Self);
+  RbSR2.Parent := PnlUpscale;
+  RbSR2.SetBounds(10, 28, 64, 24);
+  RbSR2.Caption := '2x';
+  RbSR2.Font.Color := clPzHeader;
+  RbSR2.OnClick := @UpscaleScaleClick;
+  RbSR4 := TRadioButton.Create(Self);
+  RbSR4.Parent := PnlUpscale;
+  RbSR4.SetBounds(80, 28, 64, 24);
+  RbSR4.Caption := '4x';
+  RbSR4.Font.Color := clPzHeader;
+  RbSR4.OnClick := @UpscaleScaleClick;
+  with AddButton(PnlUpscale, 'Remove', 150, 26, 94, @UpscaleOffClick, 'cancel') do
+    Hint := 'Take the AI upscale off';
+  with TLabel.Create(Self) do
+  begin
+    Parent := PnlUpscale;
+    SetBounds(8, 60, 280, 40);
+    AutoSize := False;
+    WordWrap := True;
+    Font.Color := clPzHeader;
+    Font.Height := -11;
+    Caption := Format('After the crop; shown here up to %d MP, always in the export.',
+      [PZ_SR_PREVIEW_MP]);
+  end;
 
   PnlLens := TPanel.Create(Self);
   PnlLens.Parent := TS;
@@ -1921,7 +1973,8 @@ begin
   if (R.Photo = Cur) and (Lvl > FCurLevel) then
   begin
     { the fitted view too when AI deblur waits for the full resolution }
-    if (Lvl < 3) or Viewer.Zoom100 or DeblurOf(Cur.Filters, f) then
+    if (Lvl < 3) or Viewer.Zoom100 or DeblurOf(Cur.Filters, f) or
+      (Pos('pzsr', Cur.Filters) > 0) then
       RenderCurrent;
   end;
 end;
@@ -2050,6 +2103,10 @@ var
   Ready: Boolean;
   A: TViewEntry;
   LX, LY: Double;
+  Chain: TPzChain;
+  SRScale: Integer;
+  GeoDone, SRDone, SRShow: Boolean;
+  SRW, SRH: Integer;
 begin
   if Cur = nil then
     Exit;
@@ -2072,7 +2129,12 @@ begin
     it, the AI steps run on the full-resolution image (A), and the fitted
     view shows their result scaled down }
   A := E;
-  if (E.Level = 2) and DeblurOf(Cur.Filters, DAmt) then
+  { so does AI upscale (of the camera's pixels), when it is to be shown:
+    what is left after the crops is at most PZ_SR_PREVIEW_MP }
+  SRShow := UpscaleOf(Cur.Filters, SRScale) and not FRemoveMode and
+    (Cur.W * Double(Cur.H) * Sqr(ChainZoomFactor(ParseChain(Cur.Filters))) <=
+    PZ_SR_PREVIEW_MP * 1e6 * 1.1);
+  if (E.Level = 2) and (DeblurOf(Cur.Filters, DAmt) or SRShow) then
   begin
     A := CacheFind(Cur, 3);
     if A = nil then
@@ -2141,9 +2203,70 @@ begin
     DJob := AIGet(akDepth, AIKey(Cur, akDepth, A.Img.w, A.Img.h) + Pre, Img);
     if DJob <> nil then
       pz_lensblur(@Img, @DJob.Img, LX, LY, DAmt);
+    Pre := Pre + Format('|l%s,%s,%s', [FmtF(LX), FmtF(LY), FmtF(DAmt)]);
   end;
+  { AI upscale: of the full-resolution image cropped and straightened, then
+    the other edits on its result (so a slider does not redo it). Shown when
+    that is at most PZ_SR_PREVIEW_MP; export always does it }
+  Chain := ParseChain(Cur.Filters);
+  GeoDone := False;
+  SRDone := False;
+  if UpscaleOf(Cur.Filters, SRScale) and not SRShow and not FRemoveMode then
+    FAIMsg := FAIMsg + Format('  ·  AI upscale %dx: in the export (crop to %d MP ' +
+      'or less to see it here)', [SRScale, PZ_SR_PREVIEW_MP])
+  else if Ready and SRShow then
+  begin
+    if A.Level < 3 then
+    begin
+      FAIMsg := FAIMsg + '  ·  AI upscale: decoding the full resolution…';
+      FAIBusy := True;
+    end
+    else
+    begin
+      RenderGeometry(Img, Chain);
+      GeoDone := True;
+      if Img.w * Double(Img.h) > PZ_SR_PREVIEW_MP * 1e6 then
+        FAIMsg := FAIMsg + Format('  ·  AI upscale %dx: on export only ' +
+          '(%.1f MP; crop to %d MP or less to see it here)',
+          [SRScale, Img.w * Double(Img.h) / 1e6, PZ_SR_PREVIEW_MP])
+      else
+      begin
+        DJob := AIGet(akUpscale, AIKey(Cur, akUpscale, A.Img.w, A.Img.h) +
+          Pre + '|g' + GeometryKey(Chain), Img);
+        if DJob <> nil then
+        begin
+          pz_free(@Img);
+          if SRScale = 4 then
+            pz_copy(@DJob.Img, @Img)
+          else
+            pz_resize(@DJob.Img, Max(1, DJob.Img.w div 2),
+              Max(1, DJob.Img.h div 2), @Img);
+          SRDone := True;
+          SRW := Img.w;
+          SRH := Img.h;
+        end;
+      end;
+    end;
+  end;
+  if GeoDone and not Viewer.Zoom100 then
+  begin
+    { the fitted view: down to the view's size before the other edits
+      (a quarter turn swaps the sides) }
+    W := Max(1, Viewer.ClientWidth - 8);
+    H := Max(1, Viewer.ClientHeight - 8);
+    if Odd(Cur.Rotate) then
+      s := Min(W / Img.h, H / Img.w)
+    else
+      s := Min(W / Img.w, H / Img.h);
+    if s < 1 then
+    begin
+      pz_resize(@Img, Max(1, Round(Img.w * s)), Max(1, Round(Img.h * s)), @Tmp);
+      pz_free(@Img);
+      Img := Tmp;
+    end;
+  end
   { back to screen size for the fitted view }
-  if (A <> E) and ((Img.w <> E.Img.w) or (Img.h <> E.Img.h)) then
+  else if not GeoDone and (A <> E) and ((Img.w <> E.Img.w) or (Img.h <> E.Img.h)) then
   begin
     pz_resize(@Img, E.Img.w, E.Img.h, @Tmp);
     pz_free(@Img);
@@ -2157,7 +2280,7 @@ begin
         Img.px[k] := (Img.px[k] and $FF000000) or
           (((((Img.px[k] shr 16) and 255) + 255) shr 1) shl 16) or
           ((((Img.px[k] shr 8) and 255) shr 1) shl 8) or ((Img.px[k] and 255) shr 1);
-  RenderChain(Img, ParseChain(Cur.Filters), Cur.Rotate);
+  RenderChain(Img, Chain, Cur.Rotate, GeoDone);
   if not Viewer.Zoom100 then
   begin
     W := Max(1, Viewer.ClientWidth - 8);
@@ -2177,7 +2300,7 @@ begin
     { until the full-resolution decode is in, show the screen-size image
       enlarged to the photo's real size, so 1:1 opens at once, in place }
     f := 1;
-    if (E.Level < 3) and (Max(E.Img.w, E.Img.h) > 0) then
+    if (E.Level < 3) and not GeoDone and (Max(E.Img.w, E.Img.h) > 0) then
       f := Max(1.0, Max(Cur.W, Cur.H) / Max(E.Img.w, E.Img.h));
     Viewer.SetZoomImage(Img, Round(Img.w * f), Round(Img.h * f)); // takes Img
   end
@@ -2201,6 +2324,10 @@ begin
     Info := '1:1 (drag to move, double-click to fit) · ' + Info
   else
     Info := 'fit · ' + Info;
+  if GeoDone and (E.Level = 2) then
+    Info := StringReplace(Info, 'screen size', 'full resolution', []);
+  if SRDone then
+    Info := Info + Format(' · AI upscale %dx to %dx%d', [SRScale, SRW, SRH]);
   FBaseInfo := Format('%dx%d  %s  ·  %s  ·  render %.0f ms',
     [Cur.W, Cur.H, Cur.Camera, Info, FLastRenderMs]);
   SetViewerInfo;
@@ -2420,6 +2547,63 @@ end;
 procedure TMainForm.DeblurOffClick(Sender: TObject);
 begin
   SetDeblur(False, 0);
+end;
+
+{ the upscale step goes last: RenderCurrent and export run it after the
+  crops and straightening, before the other edits }
+procedure TMainForm.SetUpscale(AOn: Boolean; Scale: Integer);
+var
+  C: TPzChain;
+  i, k: Integer;
+begin
+  if Cur = nil then
+    Exit;
+  Cur.Folder.EnsureIni;
+  C := ParseChain(Cur.Filters);
+  for i := High(C) downto 0 do
+    if C[i].Name = 'pzsr' then
+    begin
+      for k := i to High(C) - 1 do
+        C[k] := C[k + 1];
+      SetLength(C, Length(C) - 1);
+    end;
+  if AOn then
+    ChainAppend(C, MakeFilter('pzsr', [IntToStr(Scale)]));
+  Cur.Filters := ChainToString(C);
+  EditsChanged(Cur);
+  LoadSlidersFromChain;
+end;
+
+procedure TMainForm.UpscaleTileClick(Sender: TObject);
+var
+  Why: string;
+  S: Integer;
+begin
+  if Cur = nil then
+    Exit;
+  if not PzAIReady(akUpscale, Why) and not GetModel('upscale', 'AI Upscale', Why) then
+    Exit;
+  if not UpscaleOf(Cur.Filters, S) then
+    SetUpscale(True, 2)
+  else
+    LoadSlidersFromChain;
+end;
+
+procedure TMainForm.UpscaleOffClick(Sender: TObject);
+begin
+  SetUpscale(False, 0);
+end;
+
+procedure TMainForm.UpscaleScaleClick(Sender: TObject);
+var
+  S, Want: Integer;
+begin
+  if FUpdatingUI then
+    Exit;
+  Want := IfThen(RbSR4.Checked, 4, 2);
+  { the radio buttons also change when the panel is loaded: only a real change }
+  if (Cur <> nil) and UpscaleOf(Cur.Filters, S) and (S <> Want) then
+    SetUpscale(True, Want);
 end;
 
 { the lens blur step goes after the other AI steps (denoise, deblur,
@@ -2728,6 +2912,7 @@ var
   Has: Boolean;
   DA, LX, LY: Double;
   DK: TPzAIKind;
+  SR: Integer;
   T: array[TSliderKind] of Integer;
 begin
   FUpdatingUI := True;
@@ -2784,6 +2969,16 @@ begin
       PnlDeblur.Visible := (Cur <> nil) and DeblurOf(Cur.Filters, DA);
       if PnlDeblur.Visible then
         T[skDeblur] := Round(DA * 100);
+    end;
+    if PnlUpscale <> nil then
+    begin
+      PnlUpscale.Visible := (Cur <> nil) and UpscaleOf(Cur.Filters, SR);
+      if PnlUpscale.Visible then
+      begin
+        LblUpscale.Caption := Format('AI Upscale %dx', [SR]);
+        RbSR2.Checked := SR = 2;
+        RbSR4.Checked := SR = 4;
+      end;
     end;
     if PnlLens <> nil then
     begin
@@ -3254,6 +3449,7 @@ function ExportImage(const Path, Edits: string; Rot, Flags, Scale: Integer;
 var
   Img: Tpz_image;
   M: Tpz_meta;
+  S: Integer;
 begin
   Result := False;
   W := 0;
@@ -3263,9 +3459,20 @@ begin
     Exit;
   try
     PzAIApplyChain(Img, Edits, Path, nil);
-    RenderChain(Img, ParseChain(Edits), Rot);
-    if Scale > 1 then
-      PzUpscale(Img, Scale);
+    { the photo's own AI upscale goes after its crops, before its other
+      edits; a larger one asked for in the export dialog wins }
+    if UpscaleOf(Edits, S) then
+    begin
+      RenderGeometry(Img, ParseChain(Edits));
+      PzUpscale(Img, Max(S, Scale));
+      RenderChain(Img, ParseChain(Edits), Rot, True);
+    end
+    else
+    begin
+      RenderChain(Img, ParseChain(Edits), Rot);
+      if Scale > 1 then
+        PzUpscale(Img, Scale);
+    end;
     W := Img.w;
     H := Img.h;
     Result := pz_save_jpeg(PAnsiChar(Dest), @Img, 92) = 0;
@@ -4777,6 +4984,7 @@ const
   MT_DEBLUR = 21;
   MT_LENS = 22;
   MT_REMOVE = 23;
+  MT_UPSCALE = 24;
   MT_EFFECT = 100;
 
 procedure TMainForm.BuildMainMenu;
@@ -4898,6 +5106,7 @@ begin
   Item(M, 'Deblur', 'deblur', @MenuToolClick, MT_DEBLUR);
   Item(M, 'Lens Blur', 'lensblur', @MenuToolClick, MT_LENS);
   Item(M, 'Remove a Person or Thing', 'remove', @MenuToolClick, MT_REMOVE);
+  Item(M, 'Upscale', 'upscale', @MenuToolClick, MT_UPSCALE);
   Sep(M);
   Item(M, 'Find Faces', 'people', @MFacesClick);
   Item(M, 'Describe Scene', 'search', @MDescribeClick);
@@ -4994,12 +5203,13 @@ begin
       Pages.ActivePage := TabTuning;
       PickClick(nil);
     end;
-    MT_DENOISE, MT_DEBLUR, MT_LENS, MT_REMOVE: begin
+    MT_DENOISE, MT_DEBLUR, MT_LENS, MT_REMOVE, MT_UPSCALE: begin
       Pages.ActivePage := TabAI;
       case T of
         MT_DENOISE: DenoiseTileClick(nil);
         MT_DEBLUR: DeblurTileClick(nil);
         MT_LENS: LensTileClick(nil);
+        MT_UPSCALE: UpscaleTileClick(nil);
         else
           RemoveTileClick(nil);
       end;

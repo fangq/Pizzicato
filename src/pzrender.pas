@@ -14,7 +14,13 @@ const
   PZ_TILT_MAX_DEG = 10.0;
 
 { Render chain + rotation in place. Img is replaced by the result. }
-procedure RenderChain(var Img: Tpz_image; const Chain: TPzChain; Rotate: Integer);
+procedure RenderChain(var Img: Tpz_image; const Chain: TPzChain;
+  Rotate: Integer; SkipGeometry: Boolean = False);
+{ only the chain's crops and straightening, in order (an AI upscale goes
+  between them and the rest: RenderChain(..., SkipGeometry = True)) }
+procedure RenderGeometry(var Img: Tpz_image; const Chain: TPzChain);
+{ the crops and straightening as a chain string, for cache keys }
+function GeometryKey(const Chain: TPzChain): string;
 { Fraction of the source width/height that survives the crops in a chain,
   so a viewer can request a larger decode for heavily cropped photos. }
 function ChainZoomFactor(const Chain: TPzChain): Double;
@@ -32,7 +38,38 @@ begin
   Result := StrToIntDef('$' + S, 0);
 end;
 
-procedure RenderChain(var Img: Tpz_image; const Chain: TPzChain; Rotate: Integer);
+procedure RenderGeometry(var Img: Tpz_image; const Chain: TPzChain);
+var
+  i: Integer;
+  L, T, R, B: Double;
+begin
+  if Img.px = nil then
+    Exit;
+  for i := 0 to High(Chain) do
+    if Chain[i].Name = 'tilt' then
+      pz_tilt(@Img, FArg(Chain[i], 0) * PZ_TILT_MAX_DEG)
+    else if (Chain[i].Name = 'crop64') and (Length(Chain[i].Args) > 0) and
+      Crop64Decode(Chain[i].Args[0], L, T, R, B) then
+      pz_crop(@Img, L, T, R, B);
+end;
+
+function GeometryKey(const Chain: TPzChain): string;
+var
+  i: Integer;
+  G: TPzChain;
+begin
+  G := nil;
+  for i := 0 to High(Chain) do
+    if (Chain[i].Name = 'tilt') or (Chain[i].Name = 'crop64') then
+    begin
+      SetLength(G, Length(G) + 1);
+      G[High(G)] := Chain[i];
+    end;
+  Result := ChainToString(G);
+end;
+
+procedure RenderChain(var Img: Tpz_image; const Chain: TPzChain;
+  Rotate: Integer; SkipGeometry: Boolean);
 var
   i: Integer;
   F: TPzFilter;
@@ -79,9 +116,9 @@ begin
       pz_warm(@Img)
     else if N = 'unsharp2' then
       pz_sharpen(@Img, FArg(F, 0, 0.5) * 1.6, Rad)
-    else if N = 'tilt' then
+    else if (N = 'tilt') and not SkipGeometry then
       pz_tilt(@Img, FArg(F, 0) * PZ_TILT_MAX_DEG)
-    else if N = 'crop64' then
+    else if (N = 'crop64') and not SkipGeometry then
     begin
       if (Length(F.Args) > 0) and Crop64Decode(F.Args[0], L, T, R, B) then
         pz_crop(@Img, L, T, R, B);
@@ -93,8 +130,9 @@ begin
       pz_vignette(@Img, FArg(F, 0, 0.5))
     else if N = 'pzsoft' then
       pz_softfocus(@Img, FArg(F, 0, 0.5));
-    { pzdenoise, pzdeblur, pzlensblur and pzsr (AI) are applied by their callers, before and after
-      the chain; retouch and unknown filters are kept but not rendered }
+    { pzdenoise, pzdeblur, pzremove and pzlensblur (AI) are applied by their
+      callers before the chain, pzsr (AI upscale) between its geometry and
+      the rest; retouch and unknown filters are kept but not rendered }
   end;
   if Rotate <> 0 then
     pz_rotate90(@Img, Rotate);

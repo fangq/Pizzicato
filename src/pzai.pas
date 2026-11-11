@@ -86,6 +86,9 @@ function DenoiseOf(const Filters: string; out Amount: Double; out K: TPzAIKind):
 { the chain's AI deblur step (pzdeblur=1,<amount>;), first or right after
   pzdenoise: camera shake and motion blur, on the denoised image }
 function DeblurOf(const Filters: string; out Amount: Double): Boolean;
+{ the chain's AI upscale step (pzsr=1,<2|4>;): after the crops and
+  straightening, before the other edits }
+function UpscaleOf(const Filters: string; out Scale: Integer): Boolean;
 { the chain's AI lens blur step (pzlensblur=1,<x>,<y>,<amount>;), after the
   other AI steps: focus at x, y (0..1 of the upright camera image) }
 function LensBlurOf(const Filters: string; out X, Y, Amount: Double): Boolean;
@@ -455,6 +458,24 @@ begin
   Result := (i < Length(C)) and (C[i].Name = 'pzdeblur');
   if Result then
     Amount := FArg(C[i], 0, 1);
+end;
+
+function UpscaleOf(const Filters: string; out Scale: Integer): Boolean;
+var
+  C: TPzChain;
+  i: Integer;
+begin
+  Scale := 1;
+  Result := False;
+  if Pos('pzsr', Filters) = 0 then
+    Exit;
+  C := ParseChain(Filters);
+  for i := 0 to High(C) do
+    if C[i].Name = 'pzsr' then
+    begin
+      Scale := IfThen(Round(FArg(C[i], 0, 4)) <= 2, 2, 4);
+      Exit(True);
+    end;
 end;
 
 function LensBlurOf(const Filters: string; out X, Y, Amount: Double): Boolean;
@@ -920,8 +941,10 @@ begin
       try
         Ms.LoadFromFile(J.CachePath);
         PzInit(Done);
+        { an upscale's result is 4x its input }
         if (pz_decode_jpeg_mem(Ms.Memory, Ms.Size, 0, 0, 0, @Done) = 0) and
-          (Done.w = J.Img.w) and (Done.h = J.Img.h) then
+          (Done.w = J.Img.w * IfThen(J.Kind = akUpscale, 4, 1)) and
+          (Done.h = J.Img.h * IfThen(J.Kind = akUpscale, 4, 1)) then
         begin
           pz_free(@J.Img);
           J.Img := Done;
