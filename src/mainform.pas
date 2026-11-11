@@ -398,6 +398,7 @@ type
     procedure RunBench;
     procedure RunGenAll;
     procedure RunBenchAsync(Data: PtrInt);
+    procedure StartLogIdle(Data: PtrInt);
     procedure RunGenAllAsync(Data: PtrInt);
     procedure BenchViewer(F: TPzFolder; N: Integer; Dwell: Double);
     procedure BenchEdit(P: TPzPhoto);
@@ -411,6 +412,9 @@ type
 var
   MainFrm: TMainForm;
   PzStartTime: Double;
+
+{ startup timing on stderr when $PZ_STARTLOG is set }
+procedure SLog(const S: string);
 
 implementation
 
@@ -440,12 +444,23 @@ end;
 
 { TMainForm }
 
+procedure SLog(const S: string);
+begin
+  if GetEnvironmentVariable('PZ_STARTLOG') <> '' then
+  begin
+    WriteLn(StdErr, Format('[start %7.1f ms] %s',
+      [(NowSeconds - PzStartTime) * 1000, S]));
+    Flush(StdErr);
+  end;
+end;
+
 constructor TMainForm.Create(TheOwner: TComponent);
 var
   i: Integer;
   A, DBPath, LogPath: string;
   CfgDir: string;
 begin
+  SLog('form create');
   inherited CreateNew(TheOwner);
   Cache := TList.Create;
   Held := TList.Create;
@@ -506,7 +521,9 @@ begin
     Rewrite(FBenchLog);
     FBenchLogOpen := True;
   end;
+  SLog('settings');
   Lib := TPzLibrary.Create(DBPath);
+  SLog('library db open');
   FDBPath := DBPath;
   FAIDir := ExtractFileDir(DBPath) + '/ai';
   FAICache := TList.Create;
@@ -542,17 +559,21 @@ begin
       '/Pictures') then
       Lib.AddRoot(GetEnvironmentVariable('HOME') + '/Pictures');
   end;
+  SLog('roots');
   BuildUI;
+  SLog('build ui');
   OnKeyDown := @FormKeyDown;
   OnClose := @FormClose;
   OnShow := @FormShow;
   KeyPreview := True;
   Lib.LoadFromDB;
+  SLog(Format('load from db: %d folders', [Lib.Folders.Count]));
   BLog(Format('db-load: %d folders, %d ms since start',
     [Lib.Folders.Count, Round((NowSeconds - PzStartTime) * 1000)]));
   Grid.Lib := Lib;
   Strip.Lib := Lib;
   Lib.StartWorkers(Max(2, Min(16, PzCPUCount)));
+  SLog('workers');
 end;
 
 destructor TMainForm.Destroy;
@@ -576,8 +597,11 @@ end;
 procedure TMainForm.FormShow(Sender: TObject);
 begin
   OnShow := nil;
+  SLog('show');
   RebuildTree;
+  SLog('tree');
   Grid.Relayout;
+  SLog('grid layout');
   { the properties/tags panel as it was left }
   case Settings.ReadInteger('view', 'rightpanel', 0) of
     1: BtnShowProps.Down := True;
@@ -598,8 +622,17 @@ begin
   begin
     TryOpenFile;
     Lib.StartScan;
+    SLog('scan started');
     Lib.QueueBackgroundGen;
+    SLog('background gen queued');
+    if GetEnvironmentVariable('PZ_STARTLOG') <> '' then
+      Application.QueueAsyncCall(@StartLogIdle, 0);
   end;
+end;
+
+procedure TMainForm.StartLogIdle(Data: PtrInt);
+begin
+  SLog('first idle (window up)');
 end;
 
 procedure TMainForm.BuildUI;
@@ -710,7 +743,9 @@ begin
   Tree := TTreeView.Create(Self);
   Tree.Parent := PnlLibrary;
   Tree.Align := alLeft;
-  Tree.Width := Settings.ReadInteger('window', 'tree', 250);
+  { a fixed 20 em: 260 px of a 13 px (10 pt) font at 96 dpi; the form
+    scales it to the screen's dpi }
+  Tree.Width := 260;
   Tree.ReadOnly := True;
   Tree.BackgroundColor := TColor($2E2E2E);
   Tree.Color := TColor($2E2E2E);
@@ -3759,9 +3794,11 @@ begin
   TmrStatus.Enabled := False;
   TmrIni.Enabled := False;
   FlushInis;
-  Settings.WriteInteger('window', 'width', Width);
-  Settings.WriteInteger('window', 'height', Height);
-  Settings.WriteInteger('window', 'tree', Tree.Width);
+  { sizes are read as 96-dpi sizes that the form scales to the screen:
+    save them unscaled, or they grow at each start on a high-dpi screen }
+  Settings.WriteInteger('window', 'width', ScaleFormTo96(Width));
+  Settings.WriteInteger('window', 'height', ScaleFormTo96(Height));
+  Settings.DeleteKey('window', 'tree');
   Settings.WriteInteger('view', 'thumbsize', TrkSize.Position);
   Settings.WriteBool('view', 'rawpreview', ChkRawPreview.Checked);
   Settings.WriteBool('view', 'showhidden', ChkHidden.Down);

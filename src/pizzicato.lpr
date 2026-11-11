@@ -15,6 +15,7 @@ begin
   RequireDerivedFormResource := False;
   Application.Scaled := True;
   Application.Initialize;
+  SLog('application initialize');
   Application.CreateForm(TMainForm, MainFrm);
   Application.Run;
 end.

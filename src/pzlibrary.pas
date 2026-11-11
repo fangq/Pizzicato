@@ -938,6 +938,11 @@ begin
     + 'mtime INTEGER, w INTEGER, h INTEGER, taken INTEGER, fmt INTEGER, camera TEXT, '
     + 'hidden INTEGER DEFAULT 0, UNIQUE(folder,name))');
   Exec('CREATE TABLE IF NOT EXISTS thumbs(id INTEGER PRIMARY KEY, data BLOB)');
+  { which photos have a thumbnail, without the blobs: listing the ids from
+    the table itself reads its leaf pages spread over the whole file (5 s
+    for 107k thumbnails from a cold disk cache); this index of the ids is a
+    few hundred KB (13 ms). Building it reads them once. }
+  Exec('CREATE INDEX IF NOT EXISTS thumbs_ids ON thumbs(id)');
   { CLIP embeddings of the thumbnails, for search by description (pzsearch) }
   Exec('CREATE TABLE IF NOT EXISTS clip(id INTEGER PRIMARY KEY, emb BLOB)');
   { the captioner's descriptions of the thumbnails (pzcaption) }
@@ -1129,7 +1134,7 @@ begin
       end;
       sqlite3_finalize(St);
     end;
-    { which photos have thumbnails: one compact scan of the rowid b-tree }
+    { which photos have thumbnails: a scan of the thumbs_ids index }
     MaxId := 0;
     if sqlite3_prepare_v2(FDB, 'SELECT max(id) FROM photos', -1, @St, nil) =
       SQLITE_OK then
