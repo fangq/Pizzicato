@@ -103,6 +103,7 @@ type
     PnlEdit: TPanel;
     PnlEditTop: TPanel;
     BtnBack, BtnZoom, BtnUndo, BtnRedo, BtnUndoAll: TBitBtn;
+    PnlUndo: TPanel;
     TabBasic, TabTuning, TabEffects, TabAI: TTabSheet;
     MainMenu1: TMainMenu;
     MmStarred, MmHidden, MmRaw, MmSmart, MmModels: TMenuItem;
@@ -379,6 +380,8 @@ type
     procedure DoQueuedRender(Data: PtrInt);
     procedure RenderCurrent;
     procedure LoadSlidersFromChain;
+    { grey out undo / redo when there is nothing to undo or redo }
+    procedure UpdateUndoButtons;
     procedure ApplySlider(K: TSliderKind);
     procedure SetLastFilter(const AName: string; const AArgs: array of string);
     procedure AppendFilter(const AName: string; const AArgs: array of string);
@@ -885,6 +888,23 @@ begin
   Hist.Parent := PnlTools;
   Hist.Align := alBottom;
   Hist.Height := 166;
+  { undo, redo and undo all between the tools and the histogram }
+  PnlUndo := TPanel.Create(Self);
+  PnlUndo.Parent := PnlTools;
+  PnlUndo.Align := alBottom;
+  PnlUndo.Height := 42;
+  PnlUndo.Top := Hist.Top - 42;
+  PnlUndo.BevelOuter := bvNone;
+  PnlUndo.ParentColor := True;
+  BtnUndo := AddButton(PnlUndo, 'Undo', 6, 5, 88, @UndoClick, 'undo');
+  BtnUndo.Hint := 'Undo the last edit (Ctrl+Z)';
+  BtnRedo := AddButton(PnlUndo, 'Redo', 100, 5, 88, @RedoClick, 'redo');
+  BtnRedo.Hint := 'Redo (Ctrl+Y)';
+  BtnUndoAll := AddButton(PnlUndo, 'Undo All', 194, 5, 100, @UndoAllClick, 'undoall');
+  BtnUndoAll.Hint := 'Undo all edits of this photo';
+  BtnUndo.Height := 32;
+  BtnRedo.Height := 32;
+  BtnUndoAll.Height := 32;
 
   PnlEdit.ShowHint := True;
   TabIcons := TImageList.Create(Self);
@@ -1828,9 +1848,6 @@ begin
   PnlLibrary.Visible := not AOn;
   PnlTop.Visible := not AOn;
   BtnZoom.Visible := AOn;
-  BtnUndo.Visible := AOn;
-  BtnRedo.Visible := AOn;
-  BtnUndoAll.Visible := AOn;
   UpdateStarButton;
   { the properties/tags panel follows into the editor }
   if AOn then
@@ -3000,6 +3017,7 @@ begin
         Sliders[K].Position := T[K];
     FUpdatingUI := False;
   end;
+  UpdateUndoButtons;
 end;
 
 procedure TMainForm.EditsChanged(P: TPzPhoto);
@@ -3010,8 +3028,20 @@ begin
   TmrIni.Enabled := False;
   TmrIni.Enabled := True;
   if P = Cur then
+  begin
     QueueRender;
+    UpdateUndoButtons;
+  end;
   Grid.Invalidate;
+end;
+
+procedure TMainForm.UpdateUndoButtons;
+begin
+  if BtnUndo = nil then
+    Exit;
+  BtnUndo.Enabled := (Cur <> nil) and (Cur.Filters <> '');
+  BtnUndoAll.Enabled := BtnUndo.Enabled;
+  BtnRedo.Enabled := (Cur <> nil) and (Cur.Redo <> '');
 end;
 
 procedure TMainForm.FlushInis;
@@ -3856,17 +3886,10 @@ begin
     80, @TTagClick);
   BtnTExport := TB('Export…', 'export', 'Save edited copies of the photos in the tray',
     104, @ExportClick);
-  { the editor's own: actual pixels and undo, for the photo being edited }
+  { the editor's own: actual pixels (undo is under its tools) }
   Inc(X, 12);
   BtnZoom := TB('1:1', 'zoom100', 'Actual pixels / fit (1)', 64, @ZoomClick);
   BtnZoom.Visible := False;
-  BtnUndo := TB('Undo', 'undo', 'Undo the last edit (Ctrl+Z)', 84, @UndoClick);
-  BtnRedo := TB('Redo', 'redo', 'Redo (Ctrl+Y)', 84, @RedoClick);
-  BtnUndoAll := TB('Undo All', 'undoall', 'Undo all edits of this photo',
-    110, @UndoAllClick);
-  BtnUndo.Visible := False;
-  BtnRedo.Visible := False;
-  BtnUndoAll.Visible := False;
 
   { the edit view gets its own properties toggle }
   LblName.Left := 116;
