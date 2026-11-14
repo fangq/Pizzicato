@@ -2009,8 +2009,8 @@ var
   F: TPzFolder;
   N: TTreeNode;
 begin
-  { a person's photos: the tree stays on the person }
-  if Grid.PersonOnly then
+  { a person's photos, or Starred: the tree stays on it }
+  if Grid.PersonOnly or FStarMode then
     Exit;
   F := Grid.TopFolder;
   if F = nil then
