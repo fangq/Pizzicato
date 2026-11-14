@@ -742,6 +742,75 @@ def _(c):
     sparkle(c, 98, 24, 18)
 
 
+@icon("fx_hdr")  # HDR look: a photo, dark half and bright half, with a sparkle
+def _(c):
+    photo(c, sun=GOLD)
+    c.save()
+    rrect(c, 14, 24, 100, 80, 14)
+    c.clip()
+    c.rectangle(14, 24, 50, 80)
+    c.set_source_rgba(0.05, 0.05, 0.15, 0.45)
+    c.fill()
+    c.restore()
+    sparkle(c, 100, 22, 18)
+
+
+@icon("fx_sharpen")  # sharpen: a crisp triangle edge
+def _(c):
+    c.move_to(18, 106)
+    c.line_to(64, 20)
+    c.line_to(110, 106)
+    c.close_path()
+    pale(c)
+    stroke(c, BLUE, W)
+    bar(c, 40, 80, 88, 80, BLUE, W * 0.5)
+    bar(c, 52, 58, 76, 58, BLUE, W * 0.5)
+
+
+@icon("fx_saturation")  # saturation: three overlapping colour discs
+def _(c):
+    for (x, y, col) in ((48, 50, (1.0, 0.25, 0.35)), (80, 50, (0.15, 0.75, 1.0)), (64, 78, (0.25, 0.9, 0.35))):
+        c.arc(x, y, 28, 0, 2 * math.pi)
+        c.set_source_rgba(col[0], col[1], col[2], 0.7)
+        c.fill()
+
+
+@icon("fx_boost")  # boost: a rising arrow over a bar chart
+def _(c):
+    for i, h in enumerate((26, 44, 66)):
+        rrect(c, 16 + i * 32, 110 - h, 22, h, 5)
+        pale(c, GREEN)
+        stroke(c, GREEN, W * 0.5)
+    bar(c, 18, 70, 104, 22, ORANGE, W)
+    c.move_to(84, 20)
+    c.line_to(108, 18)
+    c.line_to(104, 42)
+    stroke(c, ORANGE, W)
+
+
+@icon("fx_softfocus")  # soft focus: a sharp centre fading into rings
+def _(c):
+    for r, a in ((54, 0.15), (42, 0.25), (30, 0.4)):
+        c.arc(64, 64, r, 0, 2 * math.pi)
+        c.set_source_rgba(0.55, 0.6, 1.0, a)
+        c.fill()
+    dot(c, 64, 64, 16, BLUE)
+
+
+@icon("fx_vignette")  # vignette: a photo with darkened corners
+def _(c):
+    photo(c)
+    c.save()
+    rrect(c, 14, 24, 100, 80, 14)
+    c.clip()
+    g = cairo.RadialGradient(64, 64, 22, 64, 64, 70)
+    g.add_color_stop_rgba(0, 0, 0, 0, 0)
+    g.add_color_stop_rgba(1, 0, 0, 0, 0.75)
+    c.set_source(g)
+    c.paint()
+    c.restore()
+
+
 @icon("smartsearch")  # describe-it search: a magnifier with a sparkle
 def _(c):
     c.arc(54, 56, 34, 0, 2 * math.pi)

@@ -160,6 +160,8 @@ type
     CbWB: TComboBox;
     ChkLens: TCheckBox;
     LblLensName: TLabel;
+    { the Effects tab's slider effects: a panel each, one open at a time }
+    FFxPanel: array[skSharpen..skHDR] of TPanel;
     Curve: TPzCurveEdit;
     { highlight recovery: the raw decoded with headroom, for one photo (at
       half size for the fitted view, full size for 1:1); the entry made from
@@ -203,6 +205,9 @@ type
     procedure WBPickClick(Sender: TObject);
     procedure LensCorrClick(Sender: TObject);
     procedure CurveChange(Sender: TObject);
+    procedure ShowFxPanel(K: TSliderKind; Toggle: Boolean);
+    procedure FxTileClick(Sender: TObject);
+    procedure FxRemoveClick(Sender: TObject);
     procedure CurveResetClick(Sender: TObject);
     function HlrEntry(A: TViewEntry; Amount: Double): TViewEntry;
     procedure RenderRegionSR(var Img: Tpz_image; const Chain: TPzChain;
@@ -465,6 +470,9 @@ procedure SLog(const S: string);
 implementation
 
 const
+  { the Effects tab's slider effects: their chain steps }
+  FX_FILTER: array[skSharpen..skHDR] of string = ('unsharp2', 'sat', 'Boost', 'pzsoft',
+    'pzvignette', 'pzhdr');
   { AI upscale is shown in the editor up to this size (cropped), in MP }
   PZ_SR_PREVIEW_MP = 3;
   BC_VISIBLE = 1;
@@ -937,6 +945,38 @@ var
     BB.Tag := FEffNames.Add(Name);
   end;
 
+  procedure FxTile(AParent: TWinControl; const Cap, Name, Tip: string;
+    X, YY: Integer; K: TSliderKind);
+  begin
+    AddTile(AParent, Cap, Name, Tip, X, YY, @FxTileClick).Tag := Ord(K);
+  end;
+
+  { an effect's slider and its Remove, hidden until its tile is clicked }
+  procedure FxPanel(AParent: TWinControl; const Cap: string; K: TSliderKind);
+  var
+    PP: TPanel;
+    YY: Integer;
+  begin
+    PP := TPanel.Create(Self);
+    PP.Parent := AParent;
+    PP.Align := alTop;
+    PP.Top := 2000 + Ord(K);
+    PP.Height := 106;
+    PP.BevelOuter := bvNone;
+    PP.ParentColor := True;
+    PP.Visible := False;
+    YY := 4;
+    AddSlider(PP, Cap, 0, 100, K, YY);
+    Sliders[K].Hint := 'Drag: how strong';
+    Sliders[K].ShowHint := True;
+    with AddButton(PP, 'Remove', 150, YY + 6, 94, @FxRemoveClick, 'cancel') do
+    begin
+      Tag := Ord(K);
+      Hint := 'Take this effect off';
+    end;
+    FFxPanel[K] := PP;
+  end;
+
   procedure Eff(const Cap, Name, Tip: string; X, YY, WW: Integer);
   var
     BB: TBitBtn;
@@ -1178,19 +1218,33 @@ begin
   SB.HorzScrollBar.Visible := False;
   SB.VertScrollBar.Tracking := True;
   SB.ParentColor := True;
-  EffTile(SB, 'B && W', 'bw', 'Convert to black and white', 4, 4);
-  EffTile(SB, 'Sepia', 'sepia', 'Old-photo brown tone', 86, 4);
-  EffTile(SB, 'Warmify', 'warm', 'Warmer colours', 168, 4);
-  Y := 84;
-  AddSlider(SB, 'HDR', 0, 100, skHDR, Y);
-  AddSlider(SB, 'Sharpen', 0, 100, skSharpen, Y);
-  AddSlider(SB, 'Saturation', 0, 100, skSat, Y);
-  AddSlider(SB, 'Boost', 0, 100, skBoost, Y);
-  AddSlider(SB, 'Soft Focus', 0, 100, skSoft, Y);
-  AddSlider(SB, 'Vignette', 0, 100, skVignette, Y);
-  Sliders[skHDR].Hint :=
-    'An HDR look from one photo: shadows up, highlights down, local detail kept';
-  Sliders[skHDR].ShowHint := True;
+  { the effects as tiles: the first row applies at once, the others open
+    their slider underneath (one at a time) }
+  P := TPanel.Create(Self);
+  P.Parent := SB;
+  P.Align := alTop;
+  P.Height := 234;
+  P.BevelOuter := bvNone;
+  P.ParentColor := True;
+  EffTile(P, 'B && W', 'bw', 'Convert to black and white', 4, 4);
+  EffTile(P, 'Sepia', 'sepia', 'Old-photo brown tone', 86, 4);
+  EffTile(P, 'Warmify', 'warm', 'Warmer colours', 168, 4);
+  FxTile(P, 'HDR', 'fx_hdr',
+    'An HDR look from one photo: shadows up, highlights down, local detail kept',
+    4, 80, skHDR);
+  FxTile(P, 'Sharpen', 'fx_sharpen', 'Crisper edges and detail', 86, 80, skSharpen);
+  FxTile(P, 'Saturation', 'fx_saturation', 'Stronger colours', 168, 80, skSat);
+  FxTile(P, 'Boost', 'fx_boost', 'More contrast and colour at once', 4, 156, skBoost);
+  FxTile(P, 'Soft Focus', 'fx_softfocus', 'A dreamy glow, sharp in the middle',
+    86, 156, skSoft);
+  FxTile(P, 'Vignette', 'fx_vignette', 'Darker corners, to draw the eye in', 168, 156,
+    skVignette);
+  FxPanel(SB, 'HDR', skHDR);
+  FxPanel(SB, 'Sharpen', skSharpen);
+  FxPanel(SB, 'Saturation', skSat);
+  FxPanel(SB, 'Boost', skBoost);
+  FxPanel(SB, 'Soft Focus', skSoft);
+  FxPanel(SB, 'Vignette', skVignette);
 
   { AI: the neural-network tools (GPU), each with its options under the tiles }
   TS := Pages.AddTabSheet;
@@ -2662,8 +2716,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s',
-            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s', [SRScale,
+            ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -3504,6 +3558,15 @@ begin
       LoadWB(T);
     if (ChkLens <> nil) and (Cur <> nil) then
       LoadLens;
+    { the photo's last edit is one of these effects: its slider shows }
+    if (Cur <> nil) and (FFxPanel[skHDR] <> nil) then
+    begin
+      C := ParseChain(Cur.Filters);
+      if Length(C) > 0 then
+        for K := skSharpen to skHDR do
+          if C[High(C)].Name = FX_FILTER[K] then
+            ShowFxPanel(K, False);
+    end;
     if Cur <> nil then
     begin
       Sliders[skHLR].Enabled := Cur.IsRaw;
@@ -4166,6 +4229,54 @@ begin
   end;
   Cur.Filters := ChainToString(C);
   EditsChanged(Cur);
+end;
+
+{ ---------------- the Effects tab's slider effects ---------------- }
+
+{ open K's slider (Toggle: close it when it is the one open) }
+procedure TMainForm.ShowFxPanel(K: TSliderKind; Toggle: Boolean);
+var
+  J: TSliderKind;
+  Open: Boolean;
+begin
+  if not (K in [skSharpen..skHDR]) then
+    Exit;
+  Open := not (Toggle and FFxPanel[K].Visible);
+  for J := skSharpen to skHDR do
+    if J <> K then
+      FFxPanel[J].Visible := False;
+  FFxPanel[K].Visible := Open;
+end;
+
+procedure TMainForm.FxTileClick(Sender: TObject);
+begin
+  ShowFxPanel(TSliderKind(TComponent(Sender).Tag), True);
+end;
+
+procedure TMainForm.FxRemoveClick(Sender: TObject);
+var
+  K: TSliderKind;
+  C: TPzChain;
+  i, j: Integer;
+begin
+  K := TSliderKind(TComponent(Sender).Tag);
+  if (Cur = nil) or not (K in [skSharpen..skHDR]) then
+    Exit;
+  C := ParseChain(Cur.Filters);
+  j := 0;
+  for i := 0 to High(C) do
+    if C[i].Name <> FX_FILTER[K] then
+    begin
+      C[j] := C[i];
+      Inc(j);
+    end;
+  if j = Length(C) then
+    Exit;
+  SetLength(C, j);
+  Cur.Folder.EnsureIni;
+  Cur.Filters := ChainToString(C);
+  EditsChanged(Cur);
+  LoadSlidersFromChain;
 end;
 
 { ---------------- tone curve ---------------- }
