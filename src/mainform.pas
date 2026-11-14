@@ -52,9 +52,11 @@ type
     FaceIdx: TPzFaceIndex;
     FPeople: TList;        // TPzPeopleItems shown under People in the tree
     FPeopleNode: TTreeNode;
+    FStarNode: TTreeNode;  // 'Starred' at the top: every starred photo
+    FStarMode: Boolean;    // the star filter is on because of it
     FMenuPeople: TPzPeopleItem;
     PmPeople: TPopupMenu;
-    MiPeopleName: TMenuItem;
+    MiPeopleName, MiPeopleForget, MiPeopleRemove, MiPeopleSep: TMenuItem;
     FPeopleTick: Integer;
     { scene summaries }
     CapIdx: TPzCaptionIndex;
@@ -235,6 +237,12 @@ type
     procedure LoadPeopleNames;
     procedure ShowPeople(It: TPzPeopleItem);
     procedure PeopleNameClick(Sender: TObject);
+    procedure PeopleRemoveClick(Sender: TObject);
+    procedure PeopleForgetClick(Sender: TObject);
+    procedure PeopleForgetAllClick(Sender: TObject);
+    procedure PeopleChanged;
+    procedure ShowStarred;
+    procedure UpdateStarCount;
     procedure WritePicasaFaces(const R: TPzFaceRects; const Hash, AName: string);
   private
     { state }
@@ -805,6 +813,7 @@ begin
   PzAddToImageList(TreeIcons, 'calendar'); // 0: a year
   PzAddToImageList(TreeIcons, 'folder');   // 1: an album
   PzAddToImageList(TreeIcons, 'people');   // 2: People
+  PzAddToImageList(TreeIcons, 'star');     // 3: Starred
   Tree.Images := TreeIcons;
 
   Splitter := TSplitter.Create(Self);
@@ -1532,12 +1541,58 @@ begin
     end;
     if Tree.Items.Count > 0 then
       Tree.Items[0].Expand(False);
+    { Starred, at the very top }
+    if Tree.Items.Count > 0 then
+      FStarNode := Tree.Items.Insert(Tree.Items[0], 'Starred')
+    else
+      FStarNode := Tree.Items.Add(nil, 'Starred');
+    FStarNode.ImageIndex := 3;
+    FStarNode.SelectedIndex := 3;
   finally
     Tree.EndUpdate;
     FTreeSync := False;
   end;
   FPeopleNode := nil;
   RebuildPeople;
+  if FStarMode then
+  begin
+    FTreeSync := True;
+    Tree.Selected := FStarNode;
+    FTreeSync := False;
+    UpdateStarCount;
+  end;
+end;
+
+{ Starred: every starred photo of the library, from the top }
+procedure TMainForm.ShowStarred;
+begin
+  FStarMode := True;
+  if Grid.PersonOnly then
+    ShowPeople(nil);
+  ChkStar.Down := True;
+  StarChange(nil);
+  Grid.SetScrollY(0);
+  UpdateStarCount;
+end;
+
+{ the stars live in the albums' .picasa.ini, read when the filter is on }
+procedure TMainForm.UpdateStarCount;
+var
+  i, k, n: Integer;
+  F: TPzFolder;
+begin
+  if FStarNode = nil then
+    Exit;
+  n := 0;
+  for i := 0 to Lib.Folders.Count - 1 do
+  begin
+    F := TPzFolder(Lib.Folders[i]);
+    for k := 0 to F.Count - 1 do
+      if F.Photo(k).Star then
+        Inc(n);
+  end;
+  FStarNode.Text := Format('Starred  (%d)', [n]);
+  LblStatus.Caption := Format('Starred: %d photos', [n]);
 end;
 
 { ---------------- AI models ---------------- }
@@ -1705,7 +1760,10 @@ begin
       FPeopleNode.DeleteChildren
     else
     begin
-      if Tree.Items.Count > 0 then
+      { under Starred, above the years }
+      if (FStarNode <> nil) and (FStarNode.GetNextSibling <> nil) then
+        FPeopleNode := Tree.Items.Insert(FStarNode.GetNextSibling, 'People')
+      else if (FStarNode = nil) and (Tree.Items.Count > 0) then
         FPeopleNode := Tree.Items.Insert(Tree.Items[0], 'People')
       else
         FPeopleNode := Tree.Items.Add(nil, 'People');
@@ -1817,6 +1875,68 @@ begin
   TmrIni.Enabled := True;
 end;
 
+{ the face list changed under People: rebuild it, and leave a person's
+  photos if they were the ones shown }
+procedure TMainForm.PeopleChanged;
+begin
+  RebuildPeople;
+  if Grid.PersonOnly and ((Tree.Selected = nil) or (Tree.Selected.Data = nil) or
+    not (TObject(Tree.Selected.Data) is TPzPeopleItem)) then
+  begin
+    ShowPeople(nil);
+    LblStatus.Caption := '';
+  end;
+end;
+
+{ these only change the face index in the thumbnail database: never a
+  photo, never a .picasa.ini }
+procedure TMainForm.PeopleRemoveClick(Sender: TObject);
+begin
+  if (FMenuPeople = nil) or (FaceIdx = nil) then
+    Exit;
+  if MessageDlg('Remove these faces',
+    Format('Hide the faces of "%s" (%d photos) from People? Faces like them found ' +
+    'later are hidden too.' + LineEnding + LineEnding +
+    'Only the face index changes: your photos and their .picasa.ini stay as they are.',
+    [FMenuPeople.Name, FMenuPeople.Photos]), mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
+    Exit;
+  FaceIdx.RemoveFaces(FMenuPeople);
+  FMenuPeople := nil;
+  PeopleChanged;
+end;
+
+procedure TMainForm.PeopleForgetClick(Sender: TObject);
+begin
+  if (FMenuPeople = nil) or (FaceIdx = nil) or (FMenuPeople.Kind <> pkPerson) then
+    Exit;
+  if MessageDlg('Forget this name',
+    Format('Forget the name "%s"? Its faces go back to the unnamed groups.' +
+    LineEnding + LineEnding +
+    'Your photos are not touched. Face tags already written to .picasa.ini ' +
+    '(for Picasa) stay there.', [FMenuPeople.Name]), mtConfirmation,
+    [mbYes, mbNo], 0) <> mrYes then
+    Exit;
+  FaceIdx.ForgetName(FMenuPeople.Id);
+  FMenuPeople := nil;
+  PeopleChanged;
+end;
+
+procedure TMainForm.PeopleForgetAllClick(Sender: TObject);
+begin
+  if FaceIdx = nil then
+    Exit;
+  if MessageDlg('Forget all faces',
+    'Forget every face, group and name Pizzicato has found? The photos are scanned ' +
+    'again (when finding faces is on, or when you ask).' + LineEnding +
+    LineEnding + 'Only the face index in the thumbnail database is cleared: your photos are not '
+    + 'touched, and face tags already written to .picasa.ini (for Picasa) stay there.',
+    mtWarning, [mbYes, mbNo], 0) <> mrYes then
+    Exit;
+  FaceIdx.ForgetAll;
+  FMenuPeople := nil;
+  PeopleChanged;
+end;
+
 procedure TMainForm.PeopleNameClick(Sender: TObject);
 var
   S, Hash: string;
@@ -1854,6 +1974,19 @@ procedure TMainForm.TreeChange(Sender: TObject; Node: TTreeNode);
 begin
   if FTreeSync or (Node = nil) then
     Exit;
+  if Node = FStarNode then
+  begin
+    ShowStarred;
+    Exit;
+  end;
+  { leaving Starred: the star filter it turned on goes off }
+  if FStarMode then
+  begin
+    FStarMode := False;
+    ChkStar.Down := False;
+    StarChange(nil);
+    LblStatus.Caption := '';
+  end;
   { People: a person or group shows just their photos }
   if (Node = FPeopleNode) or ((Node.Data <> nil) and
     (TObject(Node.Data) is TPzPeopleItem)) then
@@ -2025,6 +2158,9 @@ end;
 procedure TMainForm.StarChange(Sender: TObject);
 begin
   Grid.StarOnly := ChkStar.Down;
+  { the button turned off by hand: no longer the Starred section }
+  if (Sender <> nil) and not ChkStar.Down then
+    FStarMode := False;
 end;
 
 procedure TMainForm.HiddenChange(Sender: TObject);
@@ -2526,8 +2662,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s', [SRScale,
-            ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s',
+            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -4333,6 +4469,11 @@ begin
   if P = Cur then
     UpdateStarButton;
   Strip.Invalidate;
+  if FStarMode then
+  begin
+    UpdateStarCount;
+    Grid.Relayout;
+  end;
 end;
 
 procedure TMainForm.RotatePhoto(P: TPzPhoto; Delta: Integer);
@@ -6470,6 +6611,12 @@ begin
   { an album: in the folder list or a folder header in the grid }
   PmPeople := TPopupMenu.Create(Self);
   MiPeopleName := AddMI(PmPeople, 'Name This Person…', 'tag', '', @PeopleNameClick);
+  MiPeopleForget := AddMI(PmPeople, 'Forget This Name', 'cancel', '',
+    @PeopleForgetClick);
+  MiPeopleRemove := AddMI(PmPeople, 'Remove These Faces (not a person)…',
+    'remove', '', @PeopleRemoveClick);
+  MiPeopleSep := AddMI(PmPeople, '-', '', '', nil);
+  AddMI(PmPeople, 'Forget All Faces…', 'trash', '', @PeopleForgetAllClick);
   PmFolder := TPopupMenu.Create(Self);
   MiFSelect := AddMI(PmFolder, 'Select All Photos', 'library', '', @MFSelectClick);
   MiFHold := AddMI(PmFolder, 'Hold All in Tray', 'pin', '', @MFHoldClick);
@@ -6588,6 +6735,21 @@ begin
       MiPeopleName.Caption := 'Name This Person…'
     else
       MiPeopleName.Caption := 'Rename…';
+    MiPeopleName.Visible := True;
+    MiPeopleForget.Visible := FMenuPeople.Kind = pkPerson;
+    MiPeopleRemove.Visible := True;
+    MiPeopleSep.Visible := True;
+    PmPeople.PopUp;
+    Exit;
+  end;
+  { People itself: only forgetting them all }
+  if (N <> nil) and (N = FPeopleNode) and (FaceIdx <> nil) then
+  begin
+    FMenuPeople := nil;
+    MiPeopleName.Visible := False;
+    MiPeopleForget.Visible := False;
+    MiPeopleRemove.Visible := False;
+    MiPeopleSep.Visible := False;
     PmPeople.PopUp;
     Exit;
   end;

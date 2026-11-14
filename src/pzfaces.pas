@@ -54,6 +54,7 @@ type
     FAuto: Boolean;          // scan every new photo; else only on request
     FWork: TPzWorkList;
     FJobDone, FJobTotal: Integer;
+    FReload: Boolean;        // the groups changed in the DB: read them again
   protected
     procedure Execute; override;
   public
@@ -74,6 +75,15 @@ type
     { name a group (an existing name joins that person); returns the person }
     function NameGroup(GroupId: Int64; const AName: string; out Hash: string): Int64;
     function RenamePerson(PersonId: Int64; const AName: string): Boolean;
+    { not a person (or not one to keep): the faces are hidden, and faces like
+      them found later too. Only the face index changes: no photo, no
+      .picasa.ini. }
+    procedure RemoveFaces(Item: TPzPeopleItem);
+    { a named person's faces go back to being unnamed; the name is forgotten }
+    procedure ForgetName(PersonId: Int64);
+    { every face, name and scan is forgotten (the index only; photos and
+      .picasa.ini stay as they are); the photos are scanned again when asked }
+    procedure ForgetAll;
     function PersonHash(PersonId: Int64): string;
     { photo id -> 'Name1, Name2', for the search box }
     function PhotoNames: TStringList;
@@ -182,6 +192,50 @@ begin
   FWake.Free;
   FWork.Free;
   inherited Destroy;
+end;
+
+procedure TPzFaceIndex.RemoveFaces(Item: TPzPeopleItem);
+begin
+  if (FMain = nil) or (Item = nil) then
+    Exit;
+  { a negative group: hidden, and still a group faces can match }
+  if Item.Kind = pkGroup then
+    Exec(FMain, Format('UPDATE faces SET grp = -grp WHERE grp = %d AND person = 0',
+      [Item.Id]))
+  else
+  begin
+    Exec(FMain, Format('UPDATE faces SET grp = -ABS(grp), person = 0 WHERE person = %d',
+      [Item.Id]));
+    Exec(FMain, Format('DELETE FROM persons WHERE id = %d', [Item.Id]));
+  end;
+  FReload := True;
+  FChanged := True;
+  FWake.SetEvent;
+end;
+
+procedure TPzFaceIndex.ForgetName(PersonId: Int64);
+begin
+  if FMain = nil then
+    Exit;
+  Exec(FMain, Format('UPDATE faces SET person = 0 WHERE person = %d', [PersonId]));
+  Exec(FMain, Format('DELETE FROM persons WHERE id = %d', [PersonId]));
+  FChanged := True;
+end;
+
+procedure TPzFaceIndex.ForgetAll;
+begin
+  if FMain = nil then
+    Exit;
+  Exec(FMain, 'BEGIN IMMEDIATE');
+  Exec(FMain, 'DELETE FROM faces');
+  Exec(FMain, 'DELETE FROM facescan');
+  Exec(FMain, 'DELETE FROM persons');
+  Exec(FMain, 'COMMIT');
+  FFaces := 0;
+  FDone := 0;
+  FReload := True;
+  FChanged := True;
+  FWake.SetEvent;
 end;
 
 procedure TPzFaceIndex.Stop;
@@ -417,6 +471,7 @@ type
   TCentroid = record
     Sum: array[0..FACE_DIM - 1] of Double;
     N: Integer;
+    Rej: Boolean;  // removed: faces that match it are hidden too
   end;
 var
   DB: psqlite3;
@@ -441,6 +496,42 @@ var
     Result := Terminated or (not FAuto and FWork.Cancelled);
   end;
 
+  { the groups so far, from their faces (removed ones as negative groups) }
+  procedure LoadGroups;
+  var
+    gg, nn, kk: Integer;
+  begin
+    FReload := False;
+    Grp := nil;
+    FFaces := 0;
+    if sqlite3_prepare_v2(DB,
+      'SELECT grp, emb FROM faces WHERE grp <> 0 AND emb IS NOT NULL', -1, @St, nil) =
+      SQLITE_OK then
+    begin
+      while not Terminated and (sqlite3_step(St) = SQLITE_ROW) do
+      begin
+        gg := sqlite3_column_int(St, 0);
+        if sqlite3_column_bytes(St, 1) <> FACE_DIM * 4 then
+          Continue;
+        if Abs(gg) >= Length(Grp) then
+          SetLength(Grp, Abs(gg) + 1024);
+        P := sqlite3_column_blob(St, 1);
+        for kk := 0 to FACE_DIM - 1 do
+          Grp[Abs(gg)].Sum[kk] := Grp[Abs(gg)].Sum[kk] + PSingle(P + 4 * kk)^;
+        Inc(Grp[Abs(gg)].N);
+        if gg < 0 then
+          Grp[Abs(gg)].Rej := True;
+        Inc(FFaces);
+      end;
+      sqlite3_finalize(St);
+    end;
+    nn := 0;
+    for gg := 1 to High(Grp) do
+      if Grp[gg].N > 0 then
+        nn := gg;
+    SetLength(Grp, nn + 1);
+  end;
+
 begin
   DB := nil;
   Det := nil;
@@ -455,37 +546,15 @@ begin
     end;
     sqlite3_busy_timeout(DB, 10000);
     MakeTables(DB);
-    { the groups so far, from their faces }
-    if sqlite3_prepare_v2(DB,
-      'SELECT grp, emb FROM faces WHERE grp > 0 AND emb IS NOT NULL', -1, @St, nil) =
-      SQLITE_OK then
-    begin
-      while not Terminated and (sqlite3_step(St) = SQLITE_ROW) do
-      begin
-        g := sqlite3_column_int(St, 0);
-        if sqlite3_column_bytes(St, 1) <> FACE_DIM * 4 then
-          Continue;
-        if g >= Length(Grp) then
-          SetLength(Grp, g + 1024);
-        P := sqlite3_column_blob(St, 1);
-        for k := 0 to FACE_DIM - 1 do
-          Grp[g].Sum[k] := Grp[g].Sum[k] + PSingle(P + 4 * k)^;
-        Inc(Grp[g].N);
-        Inc(FFaces);
-      end;
-      sqlite3_finalize(St);
-    end;
-    n := 0;
-    for g := 1 to High(Grp) do
-      if Grp[g].N > 0 then
-        n := g;
-    SetLength(Grp, n + 1);
+    LoadGroups;
     sqlite3_prepare_v2(DB, 'INSERT INTO faces(photo, x, y, w, h, score, emb, grp) ' +
       'VALUES(?, ?, ?, ?, ?, ?, ?, ?)', -1, @Ins, nil);
     sqlite3_prepare_v2(DB, 'INSERT OR REPLACE INTO facescan(photo, n) VALUES(?, ?)',
       -1, @Scan, nil);
     while not Terminated do
     begin
+      if FReload then
+        LoadGroups;
       { manual mode: nothing to do until asked }
       All := True;
       Want := nil;
@@ -601,7 +670,11 @@ begin
               if g > 0 then
               begin
                 sqlite3_bind_blob(Ins, 7, @E[0], FACE_DIM * 4, nil);
-                sqlite3_bind_int(Ins, 8, g);
+                { like faces that were removed: hidden too }
+                if Grp[g].Rej then
+                  sqlite3_bind_int(Ins, 8, -g)
+                else
+                  sqlite3_bind_int(Ins, 8, g);
               end
               else
               begin
