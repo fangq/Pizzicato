@@ -84,6 +84,10 @@ type
     function HitFolder(X, Y: Integer): TPzFolder;   // the folder under a point
     procedure ScrollToFolder(F: TPzFolder);
     procedure EnsureVisible(P: TPzPhoto);
+    { the first photo of the row at the top of the view (where to come back
+      to), and scrolling so its row is at the top again }
+    function TopPhoto: TPzPhoto;
+    procedure ScrollToPhoto(P: TPzPhoto);
     procedure Select(P: TPzPhoto; Mode: TPzSelMode = smReplace);
     procedure ClearSelection;
     procedure Forget(P: TPzPhoto);  // drop references to a removed photo
@@ -1347,6 +1351,49 @@ begin
     SetScrollY(R.Top - CELL_PAD - IfThen(idx < FCols, HEADER_H, 0))
   else if R.Bottom + CELL_PAD > FScrollY + ClientHeight then
     SetScrollY(R.Bottom + CELL_PAD - ClientHeight);
+end;
+
+function TPzGrid.TopPhoto: TPzPhoto;
+var
+  i, k, idx, Want: Integer;
+  F: TPzFolder;
+begin
+  Result := nil;
+  for i := 0 to FShown.Count - 1 do
+  begin
+    F := TPzFolder(FShown[i]);
+    if F.Top + F.Height <= FScrollY then
+      Continue;
+    { its first shown photo of the row at the top (the first, under the header) }
+    Want := Max(0, (FScrollY - F.Top - HEADER_H) div Max(1, FCell)) * FCols;
+    idx := -1;
+    for k := 0 to F.Count - 1 do
+      if IsShown(F.Photo(k)) then
+      begin
+        Inc(idx);
+        Result := F.Photo(k);
+        if idx >= Want then
+          Exit;
+      end;
+    Exit;
+  end;
+end;
+
+procedure TPzGrid.ScrollToPhoto(P: TPzPhoto);
+var
+  idx: Integer;
+  R: TRect;
+begin
+  if (P = nil) or not PhotoVisible(P) then
+    Exit;
+  idx := ShownIndex(P);
+  if idx < FCols then
+    SetScrollY(P.Folder.Top) // its folder's header shows too
+  else
+  begin
+    R := CellRect(P.Folder, idx);
+    SetScrollY(R.Top - CELL_PAD);
+  end;
 end;
 
 { TPzViewer }

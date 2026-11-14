@@ -209,6 +209,8 @@ type
     procedure ShowFxPanel(K: TSliderKind; Toggle: Boolean);
     procedure FxTileClick(Sender: TObject);
     procedure TuneTileClick(Sender: TObject);
+    function FindPhoto(const Path: string): TPzPhoto;
+    procedure RestoreView(Data: PtrInt);
     procedure ShowTunePanel(I: Integer; Toggle: Boolean);
     procedure FxRemoveClick(Sender: TObject);
     procedure CurveResetClick(Sender: TObject);
@@ -695,6 +697,9 @@ begin
     Application.QueueAsyncCall(@RunBenchAsync, 0)
   else
   begin
+    { back where the library was left, unless a photo was asked for }
+    if FOpenFile = '' then
+      Application.QueueAsyncCall(@RestoreView, 0);
     TryOpenFile;
     Lib.StartScan;
     SLog('scan started');
@@ -1606,6 +1611,69 @@ begin
   TryOpenFile;
 end;
 
+function TMainForm.FindPhoto(const Path: string): TPzPhoto;
+var
+  i, k: Integer;
+  F: TPzFolder;
+  Dir, Nm: string;
+begin
+  Result := nil;
+  Dir := ExtractFileDir(Path);
+  Nm := ExtractFileName(Path);
+  for i := 0 to Lib.Folders.Count - 1 do
+  begin
+    F := TPzFolder(Lib.Folders[i]);
+    if F.Path = Dir then
+    begin
+      for k := 0 to F.Count - 1 do
+        if F.Photo(k).Name = Nm then
+          Exit(F.Photo(k));
+      Exit;
+    end;
+  end;
+end;
+
+{ after the first layout: the Starred section, the scroll and the selection
+  as they were at the last close }
+procedure TMainForm.RestoreView(Data: PtrInt);
+var
+  P, Sel: TPzPhoto;
+  N: TTreeNode;
+begin
+  if FEditMode then
+    Exit;
+  if Settings.ReadBool('view', 'starred', False) and (FStarNode <> nil) then
+  begin
+    FTreeSync := True;
+    Tree.Selected := FStarNode;
+    FTreeSync := False;
+    ShowStarred;
+  end;
+  Grid.Relayout;
+  Sel := FindPhoto(Settings.ReadString('view', 'selected', ''));
+  P := FindPhoto(Settings.ReadString('view', 'topphoto', ''));
+  if P <> nil then
+    Grid.ScrollToPhoto(P);
+  if Sel <> nil then
+  begin
+    Grid.Select(Sel);
+    if P = nil then
+      Grid.EnsureVisible(Sel);
+  end;
+  { the tree on the album at the top }
+  if not FStarMode and (Grid.TopFolder <> nil) then
+  begin
+    N := Tree.Items.FindNodeWithData(Grid.TopFolder);
+    if N <> nil then
+    begin
+      FTreeSync := True;
+      Tree.Selected := N;
+      N.MakeVisible;
+      FTreeSync := False;
+    end;
+  end;
+end;
+
 procedure TMainForm.TryOpenFile;
 var
   i, k: Integer;
@@ -2134,6 +2202,10 @@ begin
   end;
   if Grid.PersonOnly then
     ShowPeople(nil);
+  { the tree following the grid (its album at the top; GTK can report that
+    after the fact): nothing to scroll to }
+  if (Node.Data <> nil) and (TObject(Node.Data) = Grid.TopFolder) then
+    Exit;
   if Node.Data <> nil then
     Grid.ScrollToFolder(TPzFolder(Node.Data))
   else if Node.HasChildren and (Node.GetFirstChild <> nil) and
@@ -2799,8 +2871,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s',
-            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s', [SRScale,
+            ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -5263,6 +5335,19 @@ begin
   Settings.WriteInteger('window', 'width', ScaleFormTo96(Width));
   Settings.WriteInteger('window', 'height', ScaleFormTo96(Height));
   Settings.DeleteKey('window', 'tree');
+  { where the library was: the photo at the top, the one selected (or being
+    edited), and the Starred section }
+  if Grid.TopPhoto <> nil then
+    Settings.WriteString('view', 'topphoto', Grid.TopPhoto.Path)
+  else
+    Settings.DeleteKey('view', 'topphoto');
+  if FEditMode and (Cur <> nil) then
+    Settings.WriteString('view', 'selected', Cur.Path)
+  else if Grid.Selected <> nil then
+    Settings.WriteString('view', 'selected', Grid.Selected.Path)
+  else
+    Settings.DeleteKey('view', 'selected');
+  Settings.WriteBool('view', 'starred', FStarMode);
   Settings.WriteInteger('view', 'thumbsize', TrkSize.Position);
   Settings.WriteBool('view', 'rawpreview', ChkRawPreview.Checked);
   Settings.WriteBool('view', 'showhidden', ChkHidden.Down);
