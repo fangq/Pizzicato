@@ -30,7 +30,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -72,6 +74,48 @@ struct pz_ai {
     MNN::Transformer::Llm* llm = nullptr;
 #endif
 };
+
+/* MNN prints its CPU probe ("CPU Group: [...]", "The device supports: ...")
+ * to stdout the first time a CPU runtime is made. Make one up front with
+ * stdout sent to /dev/null; PZ_AI_VERBOSE=1 keeps the lines. */
+static void quiet_init(void) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* v = getenv("PZ_AI_VERBOSE");
+        int nul, keep;
+
+        if (v && *v && *v != '0') {
+            return;
+        }
+
+        fflush(stdout);
+        nul = open("/dev/null", O_WRONLY);
+        keep = nul >= 0 ? dup(1) : -1;
+
+        if (keep >= 0) {
+            dup2(nul, 1);
+        }
+
+        {
+            MNN::ScheduleConfig c;
+            c.type = MNN_FORWARD_CPU;
+            c.numThread = 1;
+            std::vector<MNN::ScheduleConfig> cs{c};
+            MNN::Interpreter::createRuntime(cs);
+        }
+
+        fflush(stdout);
+
+        if (keep >= 0) {
+            dup2(keep, 1);
+            close(keep);
+        }
+
+        if (nul >= 0) {
+            close(nul);
+        }
+    });
+}
 
 extern "C" int pz_ai_available(void) {
     return 1;
@@ -279,6 +323,7 @@ static bool make_session(pz_ai* h, const char* model, int device, int tile, int 
 }
 
 extern "C" int pz_ai_open(const char* model, int device, int tile, int threads, pz_ai** out) {
+    quiet_init();
     *out = nullptr;
     g_err.clear();
     std::unique_ptr<pz_ai> h(new pz_ai());
@@ -2130,6 +2175,7 @@ static std::string tidy_caption(std::string s, bool cut_off) {
 }
 
 extern "C" int pz_ai_caption_open(const char* dir, int device, pz_ai** out) {
+    quiet_init();
     *out = nullptr;
 #ifndef PZ_HAVE_LLM
     (void)dir;
