@@ -162,6 +162,7 @@ type
     LblLensName: TLabel;
     { the Effects tab's slider effects: a panel each, one open at a time }
     FFxPanel: array[skSharpen..skHDR] of TPanel;
+    FTunePanel: array[0..8] of TPanel;
     Curve: TPzCurveEdit;
     { highlight recovery: the raw decoded with headroom, for one photo (at
       half size for the fitted view, full size for 1:1); the entry made from
@@ -207,6 +208,8 @@ type
     procedure CurveChange(Sender: TObject);
     procedure ShowFxPanel(K: TSliderKind; Toggle: Boolean);
     procedure FxTileClick(Sender: TObject);
+    procedure TuneTileClick(Sender: TObject);
+    procedure ShowTunePanel(I: Integer; Toggle: Boolean);
     procedure FxRemoveClick(Sender: TObject);
     procedure CurveResetClick(Sender: TObject);
     function HlrEntry(A: TViewEntry; Amount: Double): TViewEntry;
@@ -470,6 +473,16 @@ procedure SLog(const S: string);
 implementation
 
 const
+  { the Tuning tab's tools (its tiles and their panels) }
+  TP_WB = 0;
+  TP_LIGHT = 1;
+  TP_COLOR = 2;
+  TP_HLR = 3;
+  TP_BC = 4;
+  TP_VIB = 5;
+  TP_CLAR = 6;
+  TP_HAZE = 7;
+  TP_CURVE = 8;
   { the Effects tab's slider effects: their chain steps }
   FX_FILTER: array[skSharpen..skHDR] of string = ('unsharp2', 'sat', 'Boost', 'pzsoft',
     'pzvignette', 'pzhdr');
@@ -933,7 +946,7 @@ var
   TS: TTabSheet;
   Y: Integer;
   B: TBitBtn;
-  P: TPanel;
+  P, PP: TPanel;
   SB: TScrollBox;
   BtnCropTile: TSpeedButton;
 
@@ -943,6 +956,25 @@ var
   begin
     BB := AddTile(AParent, Cap, Name, Tip, X, YY, @EffectClick);
     BB.Tag := FEffNames.Add(Name);
+  end;
+
+  procedure TuneTile(AParent: TWinControl; const Cap, Name, Tip: string;
+    X, YY, I: Integer);
+  begin
+    AddTile(AParent, Cap, Name, Tip, X, YY, @TuneTileClick).Tag := I;
+  end;
+
+  function TunePanel(AParent: TWinControl; I, H: Integer): TPanel;
+  begin
+    Result := TPanel.Create(Self);
+    Result.Parent := AParent;
+    Result.Align := alTop;
+    Result.Top := 3000 + I;
+    Result.Height := H;
+    Result.BevelOuter := bvNone;
+    Result.ParentColor := True;
+    Result.Visible := False;
+    FTunePanel[I] := Result;
   end;
 
   procedure FxTile(AParent: TWinControl; const Cap, Name, Tip: string;
@@ -1144,66 +1176,117 @@ begin
   SB.HorzScrollBar.Visible := False;
   SB.VertScrollBar.Tracking := True;
   SB.ParentColor := True;
-  Y := 8;
+  { the tuning tools as tiles; each opens its controls under them (one at
+    a time) }
+  P := TPanel.Create(Self);
+  P.Parent := SB;
+  P.Align := alTop;
+  P.Height := 234;
+  P.BevelOuter := bvNone;
+  P.ParentColor := True;
+  TuneTile(P, 'White Bal.', 'tune_wb',
+    'White balance: presets, temperature and tint, a picker',
+    4, 4, TP_WB);
+  TuneTile(P, 'Light', 'tune_light', 'Fill light, highlights and shadows', 86,
+    4, TP_LIGHT);
+  TuneTile(P, 'Color', 'tune_color', 'Colour temperature and the neutral colour picker',
+    168, 4, TP_COLOR);
+  TuneTile(P, 'Recover', 'tune_recover',
+    'Highlight recovery: bring back what was blown out (raw photos)', 4, 80, TP_HLR);
+  TuneTile(P, 'Contrast', 'tune_bc', 'Brightness and contrast', 86, 80, TP_BC);
+  TuneTile(P, 'Vibrance', 'tune_vibrance',
+    'Saturation where colour is weak; skin tones are spared', 168, 80, TP_VIB);
+  TuneTile(P, 'Clarity', 'tune_clarity',
+    'Local contrast in the midtones: texture and crispness',
+    4, 156, TP_CLAR);
+  TuneTile(P, 'Dehaze', 'tune_dehaze',
+    'Take out haze and mist; below 0 adds it', 86, 156,
+    TP_HAZE);
+  TuneTile(P, 'Curve', 'tune_curve', 'A tone curve', 168, 156, TP_CURVE);
+
   { white balance: as shot, auto, the usual presets (raw photos) or a
     temperature and tint; a picker for something neutral }
+  PP := TunePanel(SB, TP_WB, 150);
+  Y := 4;
   with TLabel.Create(Self) do
   begin
-    Parent := SB;
+    Parent := PP;
     SetBounds(10, Y + 4, 100, 18);
     Caption := 'White Balance';
   end;
   CbWB := TComboBox.Create(Self);
-  CbWB.Parent := SB;
+  CbWB.Parent := PP;
   CbWB.Style := csDropDownList;
   CbWB.SetBounds(116, Y, 94, 26);
   CbWB.OnChange := @WBChange;
-  with AddButton(SB, '', 214, Y - 1, 32, @WBPickClick, 'picker') do
+  with AddButton(PP, '', 214, Y - 1, 32, @WBPickClick, 'picker') do
     Hint := 'White balance: click something that should be grey or white';
   Inc(Y, 34);
-  AddSlider(SB, 'Temperature (K)', 2000, 25000, skWBTemp, Y);
-  AddSlider(SB, 'Tint (- green, + magenta)', -150, 150, skWBTint, Y);
-  AddSlider(SB, 'Fill Light', 0, 100, skTFill, Y);
-  AddSlider(SB, 'Highlights', 0, 100, skTHigh, Y);
-  AddSlider(SB, 'Shadows', 0, 100, skTShadow, Y);
-  AddSlider(SB, 'Highlight Recovery (raw)', 0, 100, skHLR, Y);
+  AddSlider(PP, 'Temperature (K)', 2000, 25000, skWBTemp, Y);
+  AddSlider(PP, 'Tint (- green, + magenta)', -150, 150, skWBTint, Y);
+
+  PP := TunePanel(SB, TP_LIGHT, 170);
+  Y := 4;
+  AddSlider(PP, 'Fill Light', 0, 100, skTFill, Y);
+  AddSlider(PP, 'Highlights', 0, 100, skTHigh, Y);
+  AddSlider(PP, 'Shadows', 0, 100, skTShadow, Y);
+
+  PP := TunePanel(SB, TP_COLOR, 104);
+  Y := 4;
+  AddSlider(PP, 'Color Temperature', -100, 100, skTTemp, Y);
+  BtnPick := AddButton(PP, 'Neutral Color Picker', 8, Y, 236, @PickClick, 'picker');
+  BtnPick.Hint := 'Click something that should be grey or white';
+
+  PP := TunePanel(SB, TP_HLR, 64);
+  Y := 4;
+  AddSlider(PP, 'Highlight Recovery (raw)', 0, 100, skHLR, Y);
   Sliders[skHLR].Hint := 'Bring back what was blown out, from the raw''s headroom ' +
     '(raw photos only)';
   Sliders[skHLR].ShowHint := True;
-  AddSlider(SB, 'Color Temperature', -100, 100, skTTemp, Y);
-  BtnPick := AddButton(SB, 'Neutral Color Picker', 8, Y, 236, @PickClick, 'picker');
-  BtnPick.Hint := 'Click something that should be grey or white';
-  Inc(Y, 40);
-  AddSlider(SB, 'Brightness', -100, 100, skBright, Y);
-  AddSlider(SB, 'Contrast', -100, 100, skContrast, Y);
-  AddSlider(SB, 'Vibrance', -100, 100, skVib, Y);
+
+  PP := TunePanel(SB, TP_BC, 116);
+  Y := 4;
+  AddSlider(PP, 'Brightness', -100, 100, skBright, Y);
+  AddSlider(PP, 'Contrast', -100, 100, skContrast, Y);
+
+  PP := TunePanel(SB, TP_VIB, 64);
+  Y := 4;
+  AddSlider(PP, 'Vibrance', -100, 100, skVib, Y);
   Sliders[skVib].Hint := 'Saturation where colour is weak; skin tones are spared';
-  AddSlider(SB, 'Clarity', -100, 100, skClar, Y);
+  Sliders[skVib].ShowHint := True;
+
+  PP := TunePanel(SB, TP_CLAR, 64);
+  Y := 4;
+  AddSlider(PP, 'Clarity', -100, 100, skClar, Y);
   Sliders[skClar].Hint := 'Local contrast in the midtones: texture and crispness';
-  AddSlider(SB, 'Dehaze', -100, 100, skHaze, Y);
+  Sliders[skClar].ShowHint := True;
+
+  PP := TunePanel(SB, TP_HAZE, 64);
+  Y := 4;
+  AddSlider(PP, 'Dehaze', -100, 100, skHaze, Y);
   Sliders[skHaze].Hint :=
     'Take out haze and mist (the dark channel prior); below 0 adds it';
-  Sliders[skVib].ShowHint := True;
-  Sliders[skClar].ShowHint := True;
   Sliders[skHaze].ShowHint := True;
+
   { the tone curve }
+  PP := TunePanel(SB, TP_CURVE, 244);
+  Y := 4;
   with TLabel.Create(Self) do
   begin
-    Parent := SB;
-    SetBounds(10, Y, 150, 18);
+    Parent := PP;
+    SetBounds(10, Y + 4, 150, 18);
     Caption := 'Tone Curve';
   end;
-  with AddButton(SB, 'Reset', 150, Y - 4, 94, @CurveResetClick, 'cancel') do
+  with AddButton(PP, 'Reset', 150, Y, 94, @CurveResetClick, 'cancel') do
     Hint := 'A straight line again (also: double-click the curve)';
-  Inc(Y, 26);
+  Inc(Y, 32);
   Curve := TPzCurveEdit.Create(Self);
-  Curve.Parent := SB;
+  Curve.Parent := PP;
   Curve.SetBounds(8, Y, 236, 200);
   Curve.Hint :=
     'Click to add a point, drag to move it, drag it out (or right-click) to remove it';
   Curve.ShowHint := True;
   Curve.OnChange := @CurveChange;
-  Inc(Y, 210);
 
   { Effects }
   TS := Pages.AddTabSheet;
@@ -2716,8 +2799,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s', [SRScale,
-            ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s',
+            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -3563,9 +3646,37 @@ begin
     begin
       C := ParseChain(Cur.Filters);
       if Length(C) > 0 then
+      begin
         for K := skSharpen to skHDR do
           if C[High(C)].Name = FX_FILTER[K] then
             ShowFxPanel(K, False);
+        { and a Tuning tool's }
+        L := C[High(C)];
+        if L.Name = 'pzwb' then
+          ShowTunePanel(TP_WB, False)
+        else if L.Name = 'finetune2' then
+        begin
+          if Abs(FArg(L, 4)) > 0.001 then
+            ShowTunePanel(TP_COLOR, False)
+          else
+            ShowTunePanel(TP_LIGHT, False);
+        end
+        else if L.Name = 'pzhlr' then
+          ShowTunePanel(TP_HLR, False)
+        else if L.Name = 'pzbc' then
+          ShowTunePanel(TP_BC, False)
+        else if L.Name = 'pzcurve' then
+          ShowTunePanel(TP_CURVE, False)
+        else if L.Name = 'pzpres' then
+        begin
+          if Abs(FArg(L, 2)) > 0.001 then
+            ShowTunePanel(TP_HAZE, False)
+          else if Abs(FArg(L, 1)) > 0.001 then
+            ShowTunePanel(TP_CLAR, False)
+          else
+            ShowTunePanel(TP_VIB, False);
+        end;
+      end;
     end;
     if Cur <> nil then
     begin
@@ -4246,6 +4357,25 @@ begin
     if J <> K then
       FFxPanel[J].Visible := False;
   FFxPanel[K].Visible := Open;
+end;
+
+procedure TMainForm.ShowTunePanel(I: Integer; Toggle: Boolean);
+var
+  J: Integer;
+  Open: Boolean;
+begin
+  if (I < 0) or (I > High(FTunePanel)) or (FTunePanel[I] = nil) then
+    Exit;
+  Open := not (Toggle and FTunePanel[I].Visible);
+  for J := 0 to High(FTunePanel) do
+    if J <> I then
+      FTunePanel[J].Visible := False;
+  FTunePanel[I].Visible := Open;
+end;
+
+procedure TMainForm.TuneTileClick(Sender: TObject);
+begin
+  ShowTunePanel(TComponent(Sender).Tag, True);
 end;
 
 procedure TMainForm.FxTileClick(Sender: TObject);

@@ -811,6 +811,128 @@ def _(c):
     c.restore()
 
 
+@icon("tune_wb")  # white balance: a thermometer, cool to warm
+def _(c):
+    rrect(c, 50, 14, 28, 78, 14)
+    c.set_source(grad([(0, (1.0, 0.55, 0.15)), (1, (0.2, 0.6, 1.0))], 64, 14, 64, 92))
+    c.fill_preserve()
+    stroke(c, BLUE, W * 0.6)
+    dot(c, 64, 100, 18, [(0, (0.3, 0.7, 1.0)), (1, (0.1, 0.4, 0.95))])
+    for y in (34, 50, 66):
+        bar(c, 86, y, 104, y, BLUE, W * 0.45)
+
+
+@icon("tune_light")  # light: a sun over a horizon, half in shade
+def _(c):
+    for i in range(7):
+        a = math.pi + i * math.pi / 6
+        bar(c, 64 + 34 * math.cos(a), 78 + 34 * math.sin(a), 64 + 50 * math.cos(a), 78 + 50 * math.sin(a), GOLD, W * 0.7)
+    c.arc(64, 78, 26, math.pi, 2 * math.pi)
+    c.close_path()
+    c.set_source(grad(GOLD, 38, 52, 90, 78))
+    c.fill()
+    bar(c, 12, 82, 116, 82, BLUE, W * 0.8)
+    bar(c, 28, 100, 100, 100, BLUE, W * 0.5)
+
+
+@icon("tune_color")  # colour temperature: a blue-to-orange bar and a picker drop
+def _(c):
+    rrect(c, 14, 54, 100, 26, 13)
+    c.set_source(grad([(0, (0.2, 0.55, 1.0)), (0.5, (0.95, 0.95, 0.95)), (1, (1.0, 0.55, 0.15))], 14, 0, 114, 0))
+    c.fill_preserve()
+    stroke(c, BLUE, W * 0.5)
+    c.move_to(64, 18)
+    c.line_to(76, 40)
+    c.line_to(52, 40)
+    c.close_path()
+    c.set_source(grad(RED))
+    c.fill()
+    bar(c, 64, 86, 64, 110, BLUE, W * 0.6)
+
+
+@icon("tune_recover")  # highlight recovery: a bright cloud getting its detail back
+def _(c):
+    for (x, y, r) in ((44, 66, 22), (68, 54, 28), (92, 68, 20)):
+        c.arc(x, y, r, 0, 2 * math.pi)
+        c.new_sub_path()
+    c.rectangle(44, 66, 48, 22)
+    c.set_source_rgb(0.96, 0.96, 0.98)
+    c.fill()
+    for y in (62, 72):
+        bar(c, 46, y, 90, y, BLUE, W * 0.35)
+    curved_arrow(c, 64, 64, 54, math.pi * 0.75, math.pi * 1.35, ORANGE, W * 0.7)
+
+
+@icon("tune_bc")  # brightness and contrast: a half-dark disc with rays
+def _(c):
+    for i in range(8):
+        a = i * math.pi / 4
+        bar(c, 64 + 42 * math.cos(a), 64 + 42 * math.sin(a), 64 + 56 * math.cos(a), 64 + 56 * math.sin(a), GOLD, W * 0.6)
+    c.arc(64, 64, 32, 0, 2 * math.pi)
+    c.set_source_rgb(0.97, 0.97, 0.97)
+    c.fill()
+    c.arc(64, 64, 32, math.pi / 2, 3 * math.pi / 2)
+    c.close_path()
+    c.set_source_rgb(0.15, 0.15, 0.2)
+    c.fill()
+    c.arc(64, 64, 32, 0, 2 * math.pi)
+    stroke(c, BLUE, W * 0.5)
+
+
+@icon("tune_vibrance")  # vibrance: a colour drop
+def _(c):
+    c.move_to(64, 14)
+    c.curve_to(64, 14, 100, 58, 100, 78)
+    c.curve_to(100, 100, 84, 114, 64, 114)
+    c.curve_to(44, 114, 28, 100, 28, 78)
+    c.curve_to(28, 58, 64, 14, 64, 14)
+    c.close_path()
+    c.set_source(grad([(0, (1.0, 0.3, 0.45)), (0.5, (0.7, 0.3, 1.0)), (1, (0.1, 0.7, 1.0))], 28, 14, 100, 114))
+    c.fill()
+    dot(c, 50, 84, 7, [(0, (1, 1, 1)), (1, (0.9, 0.9, 1))])
+
+
+@icon("tune_clarity")  # clarity: a crisp diamond with facets
+def _(c):
+    pts = [(64, 14), (112, 54), (64, 114), (16, 54)]
+    c.move_to(*pts[0])
+    for p_ in pts[1:]:
+        c.line_to(*p_)
+    c.close_path()
+    pale(c)
+    stroke(c, BLUE, W * 0.8)
+    bar(c, 16, 54, 112, 54, BLUE, W * 0.45)
+    bar(c, 40, 54, 64, 114, BLUE, W * 0.4)
+    bar(c, 88, 54, 64, 114, BLUE, W * 0.4)
+    sparkle(c, 98, 22, 14)
+
+
+@icon("tune_dehaze")  # dehaze: mountains clearing out of mist
+def _(c):
+    c.move_to(8, 104)
+    c.line_to(46, 40)
+    c.line_to(66, 70)
+    c.line_to(84, 46)
+    c.line_to(120, 104)
+    c.close_path()
+    c.set_source(grad(GREEN, 8, 40, 120, 104))
+    c.fill()
+    for y, a in ((74, 0.75), (88, 0.6)):
+        bar(c, 12, y, 116, y, [(0, (0.9, 0.9, 1.0)), (1, (0.7, 0.75, 0.9))], W * 0.6)
+    sparkle(c, 100, 22, 14)
+
+
+@icon("tune_curve")  # tone curve: an S in a box
+def _(c):
+    rrect(c, 14, 14, 100, 100, 12)
+    pale(c)
+    stroke(c, BLUE, W * 0.5)
+    c.move_to(22, 106)
+    c.curve_to(60, 106, 68, 22, 106, 22)
+    stroke(c, ORANGE, W * 0.8)
+    dot(c, 64, 64, 8, GOLD)
+
+
 @icon("smartsearch")  # describe-it search: a magnifier with a sparkle
 def _(c):
     c.arc(54, 56, 34, 0, 2 * math.pi)
