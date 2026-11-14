@@ -203,6 +203,10 @@ type
     procedure CurveChange(Sender: TObject);
     procedure CurveResetClick(Sender: TObject);
     function HlrEntry(A: TViewEntry; Amount: Double): TViewEntry;
+    procedure RenderRegionSR(var Img: Tpz_image; const Chain: TPzChain;
+      S: Integer; SRK: TPzAIKind; A: TViewEntry; const Pre: string;
+      T0: Double; E: TViewEntry);
+    procedure ViewerPanned(Sender: TObject);
     procedure SetHLR(Amount: Double);
     procedure LoadLens;
     procedure SetDeblur(AOn: Boolean; Amount: Double);
@@ -1405,6 +1409,7 @@ begin
   Viewer.OnPick := @ViewerPick;
   Viewer.OnZoomAt := @ViewerZoomAt;
   Viewer.OnUnzoom := @ViewerUnzoom;
+  Viewer.OnPanned := @ViewerPanned;
   Viewer.OnWheelNav := @ViewerWheel;
   Viewer.OnResize := @ViewerResize;
   B := nil;
@@ -2469,9 +2474,17 @@ begin
   Chain := ParseChain(Cur.Filters);
   GeoDone := False;
   SRDone := False;
+  { too big to upscale whole for the editor: at 1:1, the part on screen is
+    upscaled (a patch over the photo enlarged to the upscaled size) }
+  if Ready and UpscaleOf(Cur.Filters, SRScale) and not SRShow and not
+    FRemoveMode and Viewer.Zoom100 and (A.Level >= 3) then
+  begin
+    RenderRegionSR(Img, Chain, SRScale, SRK, A, Pre, T0, E);
+    Exit;
+  end;
   if UpscaleOf(Cur.Filters, SRScale) and not SRShow and not FRemoveMode then
-    FAIMsg := FAIMsg + Format('  ·  AI upscale %dx: in the export (crop to %d MP ' +
-      'or less to see it here)', [SRScale, PZ_SR_PREVIEW_MP]);
+    FAIMsg := FAIMsg + Format('  ·  AI upscale %dx: at 1:1, of the part on screen',
+      [SRScale]);
   FaceInfo := '';
   if Ready and (SRShow or FaceOn) then
   begin
@@ -2513,8 +2526,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s',
-            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s', [SRScale,
+            ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -3849,6 +3862,92 @@ begin
     else
       SetWB(8, Sliders[skWBTemp].Position, Sliders[skWBTint].Position);
   end;
+end;
+
+{ ---------------- AI upscale of the part on screen ---------------- }
+
+{ Img: the full-resolution photo after its AI steps. The view at 1:1 of the
+  upscaled photo covers about (view / S) of it: that region (on a 128 px
+  grid, with a margin, so a short pan finds it computed) goes to the
+  upscaler; the rest shows the photo enlarged. Takes Img. }
+procedure TMainForm.RenderRegionSR(var Img: Tpz_image; const Chain: TPzChain;
+  S: Integer; SRK: TPzAIKind; A: TViewEntry; const Pre: string; T0: Double;
+  E: TViewEntry);
+const
+  G = 128;
+var
+  LW, LH, CX, CY, RX0, RY0, RX1, RY1, r: Integer;
+  Crop, P, T: Tpz_image;
+  DJob: TPzAIJob;
+  HistData: Tpz_hist;
+  Info: string;
+begin
+  RenderGeometry(Img, Chain);
+  if Cur.Rotate <> 0 then
+    pz_rotate90(@Img, Cur.Rotate);
+  LW := Img.w * S;
+  LH := Img.h * S;
+  CX := Round(Viewer.ZoomU * LW);
+  CY := Round(Viewer.ZoomV * LH);
+  RX0 := Max(0, ((CX - Viewer.ClientWidth div 2) div S - G div 2) div G * G);
+  RY0 := Max(0, ((CY - Viewer.ClientHeight div 2) div S - G div 2) div G * G);
+  RX1 := Min(Img.w, ((CX + Viewer.ClientWidth div 2) div S + G div 2 + G - 1) div G * G);
+  RY1 := Min(Img.h, ((CY + Viewer.ClientHeight div 2) div S + G div
+    2 + G - 1) div G * G);
+  DJob := nil;
+  if (RX1 - RX0 >= 8) and (RY1 - RY0 >= 8) then
+  begin
+    PzInit(Crop);
+    if pz_alloc(@Crop, RX1 - RX0, RY1 - RY0) = 0 then
+    begin
+      for r := 0 to Crop.h - 1 do
+        Move(Img.px[PtrUInt(RY0 + r) * PtrUInt(Img.w) + PtrUInt(RX0)],
+          Crop.px[PtrUInt(r) * PtrUInt(Crop.w)], Crop.w * 4);
+      DJob := AIGet(SRK, AIKey(Cur, SRK, A.Img.w, A.Img.h) + Pre +
+        '|g' + GeometryKey(Chain) + Format('|r%d|%d,%d,%d,%d',
+        [Cur.Rotate, RX0, RY0, RX1, RY1]), Crop);
+      pz_free(@Crop);
+    end;
+  end;
+  { the photo with its other edits, enlarged to the upscaled size }
+  RenderChain(Img, Chain, 0, True);
+  pz_histogram(@Img, HistData);
+  Hist.SetHistogram(HistData);
+  Viewer.SetZoomImage(Img, LW, LH); // takes Img
+  if DJob <> nil then
+  begin
+    PzInit(P);
+    if S = 4 then
+      pz_copy(@DJob.Img, @P)
+    else
+    begin
+      PzInit(T);
+      pz_resize(@DJob.Img, Max(1, DJob.Img.w div 2), Max(1, DJob.Img.h div 2), @T);
+      P := T;
+    end;
+    RenderChain(P, Chain, 0, True);
+    Viewer.SetZoomPatch(P, Rect(RX0 * S, RY0 * S, RX0 * S + P.w, RY0 * S + P.h));
+  end;
+  FCurLevel := E.Level;
+  FLastRenderMs := (NowSeconds - T0) * 1000;
+  Info := '1:1 (drag to move, double-click to fit) · full resolution';
+  if DJob <> nil then
+    Info := Info + Format(' · AI upscale %dx of the part on screen (%dx%d px)',
+      [S, (RX1 - RX0) * S, (RY1 - RY0) * S])
+  else
+    FAIMsg := FAIMsg + Format('  ·  AI upscale %dx of the part on screen…', [S]);
+  FBaseInfo := Format('%dx%d  %s  ·  %s  ·  render %.0f ms',
+    [Cur.W, Cur.H, Cur.Camera, Info, FLastRenderMs]);
+  SetViewerInfo;
+end;
+
+{ a drag at 1:1 ended: an upscaled view needs the new part on screen }
+procedure TMainForm.ViewerPanned(Sender: TObject);
+var
+  S: Integer;
+begin
+  if (Cur <> nil) and UpscaleOf(Cur.Filters, S) then
+    QueueRender;
 end;
 
 { ---------------- highlight recovery ---------------- }

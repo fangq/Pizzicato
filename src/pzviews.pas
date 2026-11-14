@@ -158,6 +158,11 @@ type
     FTileCols, FTileRows, FTileCount: Integer;
     FTileClock: Int64;
     FTmrTiles: TTimer;
+    { a sharper image over part of the 1:1 view (the AI upscale of what is
+      on screen), at FPatchR in 1:1 coordinates }
+    FPatch: Tpz_image;
+    FPatchR: TRect;
+    FOnPanned: TNotifyEvent;
     { a thin bar along the image's bottom edge while AI works: filled to
       FProgress (0..1), or a sliding segment when the share done is unknown }
     FBusy: Boolean;
@@ -207,6 +212,14 @@ type
     property GrabCursor: TCursor read FGrabCursor write FGrabCursor;
     property OnZoomAt: TPzPickEvent read FOnZoomAt write FOnZoomAt;
     property OnUnzoom: TNotifyEvent read FOnUnzoom write FOnUnzoom;
+    { the 1:1 view's centre (0..1 of the image); OnPanned when a drag ends }
+    property ZoomU: Double read FZoomU;
+    property ZoomV: Double read FZoomV;
+    property OnPanned: TNotifyEvent read FOnPanned write FOnPanned;
+    { the patch (takes P's pixels; R in 1:1 coordinates); cleared with the
+      zoom image }
+    procedure SetZoomPatch(var P: Tpz_image; const R: TRect);
+    function HasPatch(const R: TRect): Boolean;
     property OnWheelNav: TPzWheelEvent read FOnWheelNav write FOnWheelNav;
     property OnContextPopup;
     property ShowGrid: Boolean read FShowGrid write SetShowGrid;
@@ -1408,9 +1421,41 @@ begin
   FTmrTiles.Enabled := False;
 end;
 
+procedure TPzViewer.SetZoomPatch(var P: Tpz_image; const R: TRect);
+var
+  i, tx, ty: Integer;
+begin
+  pz_free(@FPatch);
+  FPatch := P;
+  PzInit(P);
+  FPatchR := R;
+  { the tiles under it are made again }
+  for i := 0 to High(FTiles) do
+    if FTiles[i] <> nil then
+    begin
+      tx := i mod FTileCols;
+      ty := i div FTileCols;
+      if (tx * ZTILE < R.Right) and ((tx + 1) * ZTILE > R.Left) and
+        (ty * ZTILE < R.Bottom) and ((ty + 1) * ZTILE > R.Top) then
+      begin
+        FreeAndNil(FTiles[i]);
+        Dec(FTileCount);
+      end;
+    end;
+  Invalidate;
+end;
+
+function TPzViewer.HasPatch(const R: TRect): Boolean;
+begin
+  Result := (FPatch.px <> nil) and (R.Left >= FPatchR.Left) and
+    (R.Top >= FPatchR.Top) and (R.Right <= FPatchR.Right) and
+    (R.Bottom <= FPatchR.Bottom);
+end;
+
 procedure TPzViewer.SetZoomImage(var Img: Tpz_image; LW, LH: Integer);
 begin
   ClearTiles;
+  pz_free(@FPatch);
   pz_free(@FZImg);
   FZImg := Img;
   Img.px := nil;
@@ -1428,6 +1473,7 @@ end;
 procedure TPzViewer.ClearZoomImage;
 begin
   ClearTiles;
+  pz_free(@FPatch);
   pz_free(@FZImg);
 end;
 
@@ -1474,6 +1520,17 @@ begin
       T := T2;
     end;
   end;
+  { the sharper patch over it, where they meet }
+  if (FPatch.px <> nil) and (T.w = w) and (T.h = h) then
+    for r := Max(y0, FPatchR.Top) to Min(y0 + h, FPatchR.Top + FPatch.h) - 1 do
+    begin
+      sx0 := Max(x0, FPatchR.Left);
+      sw := Min(x0 + w, FPatchR.Left + FPatch.w) - sx0;
+      if sw > 0 then
+        Move(FPatch.px[PtrUInt(r - FPatchR.Top) * PtrUInt(FPatch.w) +
+          PtrUInt(sx0 - FPatchR.Left)],
+          T.px[PtrUInt(r - y0) * PtrUInt(w) + PtrUInt(sx0 - x0)], sw * 4);
+    end;
   Result := ImageToBitmap(T);
   pz_free(@T);
 end;
@@ -1920,6 +1977,8 @@ begin
   begin
     FDragging := False;
     Cursor := FHandCursor;
+    if FMoved and Assigned(FOnPanned) then
+      FOnPanned(Self);
     Exit;
   end;
   FDragging := False;
