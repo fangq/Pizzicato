@@ -27,7 +27,7 @@ type
   TSliderKind = (skFill, skTilt, skTFill, skTHigh, skTShadow, skTTemp,
     skBright, skContrast,
     skSharpen, skSat, skBoost, skSoft, skVignette, skHDR, skDenoise,
-    skDeblur, skLens, skFace, skWBTemp, skWBTint);
+    skDeblur, skLens, skFace, skWBTemp, skWBTint, skVib, skClar, skHaze);
 
   { TMainForm }
 
@@ -1107,6 +1107,16 @@ begin
   Inc(Y, 40);
   AddSlider(SB, 'Brightness', -100, 100, skBright, Y);
   AddSlider(SB, 'Contrast', -100, 100, skContrast, Y);
+  AddSlider(SB, 'Vibrance', -100, 100, skVib, Y);
+  Sliders[skVib].Hint := 'Saturation where colour is weak; skin tones are spared';
+  AddSlider(SB, 'Clarity', -100, 100, skClar, Y);
+  Sliders[skClar].Hint := 'Local contrast in the midtones: texture and crispness';
+  AddSlider(SB, 'Dehaze', -100, 100, skHaze, Y);
+  Sliders[skHaze].Hint :=
+    'Take out haze and mist (the dark channel prior); below 0 adds it';
+  Sliders[skVib].ShowHint := True;
+  Sliders[skClar].ShowHint := True;
+  Sliders[skHaze].ShowHint := True;
 
   { Effects }
   TS := Pages.AddTabSheet;
@@ -2456,8 +2466,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s', [SRScale,
-            ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s',
+            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -3257,7 +3267,13 @@ begin
     else if L.Name = 'pzsoft' then T[skSoft] := Round(FArg(L, 0) * 100)
     else if L.Name = 'pzvignette' then T[skVignette] :=
         Round(FArg(L, 0) * 100)
-    else if L.Name = 'pzhdr' then T[skHDR] := Round(FArg(L, 0) * 100);
+    else if L.Name = 'pzhdr' then T[skHDR] := Round(FArg(L, 0) * 100)
+    else if L.Name = 'pzpres' then
+    begin
+      T[skVib] := Round(FArg(L, 0) * 100);
+      T[skClar] := Round(FArg(L, 1) * 100);
+      T[skHaze] := Round(FArg(L, 2) * 100);
+    end;
   finally
     { the denoise step is first in the chain, not last }
     if PnlDenoise <> nil then
@@ -3445,6 +3461,8 @@ begin
     skSoft: SetLastFilter('pzsoft', [SV(Sliders[skSoft])]);
     skVignette: SetLastFilter('pzvignette', [SV(Sliders[skVignette])]);
     skHDR: SetLastFilter('pzhdr', [SV(Sliders[skHDR])]);
+    skVib, skClar, skHaze: SetLastFilter('pzpres',
+        [SV(Sliders[skVib]), SV(Sliders[skClar]), SV(Sliders[skHaze])]);
   end;
 end;
 
@@ -3512,6 +3530,8 @@ begin
             Sliders[Other].Position := 0;
         skBright, skContrast:
           if not (Other in [skBright, skContrast]) then Sliders[Other].Position := 0;
+        skVib, skClar, skHaze:
+          if not (Other in [skVib, skClar, skHaze]) then Sliders[Other].Position := 0;
         else
           Sliders[Other].Position := 0;
       end;

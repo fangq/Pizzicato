@@ -94,6 +94,8 @@ void pz_softfocus(pz_image* img, float amount);
 void pz_vignette(pz_image* img, float amount);
 /* an HDR look: shadows up, highlights down, local detail kept; amount 0..1 */
 void pz_hdr(pz_image* img, float amount);
+/* vibrance, clarity (midtone local contrast) and dehaze, each -1..1 */
+void pz_presence(pz_image* img, float vib, float clar, float haze);
 /* white balance: rebalance a photo shown for illuminant (k0 K, t0 tint) to
  * (kelvin, tint), a Bradford adaptation in linear light; tint + = magenta */
 void pz_wb(pz_image* img, float kelvin, float tint, float k0, float t0);

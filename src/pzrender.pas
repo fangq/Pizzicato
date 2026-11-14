@@ -170,6 +170,9 @@ begin
       pz_softfocus(@Img, FArg(F, 0, 0.5))
     else if N = 'pzhdr' then
       pz_hdr(@Img, FArg(F, 0, 0.5))
+    { vibrance, clarity, dehaze: pzpres=1,<vib>,<clarity>,<dehaze> }
+    else if N = 'pzpres' then
+      pz_presence(@Img, FArg(F, 0), FArg(F, 1), FArg(F, 2))
     { white balance: pzwb=1,<mode>,<K>,<tint>,<as-shot K>,<as-shot tint> }
     else if (N = 'pzlens') and not SkipGeometry then
       ApplyLens(Img, F)
@@ -212,7 +215,7 @@ begin
   case Name of
     'fill', 'finetune2', 'autolight', 'autocolor', 'enhance', 'sat', 'Boost', 'bw',
     'sepia', 'warm', 'unsharp2', 'tilt', 'crop64', 'pzbc', 'pzvignette',
-    'pzsoft', 'pzhdr', 'pzwb', 'pzlens',
+    'pzsoft', 'pzhdr', 'pzwb', 'pzlens', 'pzpres',
     'pzdenoise', 'pzdeblur', 'pzlensblur', 'pzsr':
       Result := True;
     else

@@ -4020,3 +4020,364 @@ int pz_raw_asshot(const char* path, float* kelvin, float* tint) {
     libraw_close(lr);
     return rc;
 }
+
+/* ---------------- presence: vibrance, clarity, dehaze ----------------
+ *
+ * vibrance: saturation that grows where colour is weak and spares skin
+ * tones and colours that are strong already; < 0 mutes.
+ * clarity: midtone local contrast: the luma's detail over an edge-preserving
+ * base (a guided filter on a ~640 px copy, as the HDR look) is amplified,
+ * weighted towards the midtones so shadows and highlights do not clip.
+ * dehaze: the dark channel prior (He, Sun, Tang 2009): the haze colour is
+ * the brightest of the dark channel, the haze's share per pixel follows the
+ * dark channel of image / haze colour, smoothed by a guided filter, and the
+ * haze is taken out (amount < 0 adds it). Each 0 is off; all -1..1. */
+
+/* the guided filter of p guided by g (both lw x lh), radius r, into q */
+static void guided(const float* g, const float* p, int lw, int lh, int r, float eps, float* q) {
+    const size_t m = (size_t)lw * lh;
+    float* mg = (float*)malloc(m * sizeof(float)), *mp = (float*)malloc(m * sizeof(float));
+    float* gg = (float*)malloc(m * sizeof(float)), *gp = (float*)malloc(m * sizeof(float));
+    size_t i;
+
+    if (!mg || !mp || !gg || !gp) {
+        memcpy(q, p, m * sizeof(float));
+        goto out;
+    }
+
+    for (i = 0; i < m; i++) {
+        mg[i] = g[i];
+        mp[i] = p[i];
+        gg[i] = g[i] * g[i];
+        gp[i] = g[i] * p[i];
+    }
+
+    lb_box(mg, lw, lh, r);
+    lb_box(mp, lw, lh, r);
+    lb_box(gg, lw, lh, r);
+    lb_box(gp, lw, lh, r);
+
+    for (i = 0; i < m; i++) {
+        float var = gg[i] - mg[i] * mg[i], cov = gp[i] - mg[i] * mp[i];
+        float a = cov / ((var > 0 ? var : 0) + eps);
+        gg[i] = a;                 /* a */
+        gp[i] = mp[i] - a * mg[i]; /* b */
+    }
+
+    lb_box(gg, lw, lh, r);
+    lb_box(gp, lw, lh, r);
+
+    for (i = 0; i < m; i++) {
+        q[i] = gg[i] * g[i] + gp[i];
+    }
+
+out:
+    free(mg);
+    free(mp);
+    free(gg);
+    free(gp);
+}
+
+/* a shrunk map (lw x lh, factor s) at full-size pixel (x, y), bilinear */
+static inline float up_at(const float* m, int lw, int lh, int s, int x, int y) {
+    float fx = (x + 0.5f) / s - 0.5f, fy = (y + 0.5f) / s - 0.5f, ax, ay;
+    int x0, y0, x1, y1;
+
+    fx = fx < 0 ? 0 : fx;
+    fy = fy < 0 ? 0 : fy;
+    x0 = (int)fx;
+    y0 = (int)fy;
+    ax = fx - x0;
+    ay = fy - y0;
+    x0 = x0 < lw ? x0 : lw - 1;
+    y0 = y0 < lh ? y0 : lh - 1;
+    x1 = x0 + 1 < lw ? x0 + 1 : x0;
+    y1 = y0 + 1 < lh ? y0 + 1 : y0;
+    return (m[(size_t)y0 * lw + x0] * (1 - ax) + m[(size_t)y0 * lw + x1] * ax) * (1 - ay) +
+           (m[(size_t)y1 * lw + x0] * (1 - ax) + m[(size_t)y1 * lw + x1] * ax) * ay;
+}
+
+static void dehaze(pz_image* img, float amount) {
+    const int W = img->w, H = img->h;
+    const size_t n = (size_t)W * H;
+    int s = (W > H ? W : H) / 640, lw, lh, r, y;
+    float* dk, *gr, *t, A[3] = {1, 1, 1};
+    size_t i, m;
+
+    s = s < 1 ? 1 : s;
+    lw = (W + s - 1) / s;
+    lh = (H + s - 1) / s;
+    m = (size_t)lw * lh;
+    dk = (float*)malloc(m * sizeof(float));
+    gr = (float*)calloc(m, sizeof(float));
+    t = (float*)malloc(m * sizeof(float));
+
+    if (!dk || !gr || !t) {
+        goto out;
+    }
+
+    /* the shrunk image's dark channel (min of the channels, then of a
+     * neighbourhood) and its grey (the guide) */
+    for (i = 0; i < m; i++) {
+        dk[i] = 1;
+    }
+
+    for (y = 0; y < H; y++) {
+        int x;
+
+        for (x = 0; x < W; x++) {
+            uint32_t p = img->px[(size_t)y * W + x];
+            float rr = ((p >> 16) & 255) / 255.f, gg = ((p >> 8) & 255) / 255.f, bb = (p & 255) / 255.f;
+            float mn = rr < gg ? (rr < bb ? rr : bb) : (gg < bb ? gg : bb);
+            size_t j = (size_t)(y / s) * lw + x / s;
+            dk[j] = mn < dk[j] ? mn : dk[j];
+            gr[j] += (0.299f * rr + 0.587f * gg + 0.114f * bb) / (float)(s * s);
+        }
+    }
+
+    r = (int)lrintf(0.012f * (lw > lh ? lw : lh));
+    r = r < 2 ? 2 : r;
+    {
+        /* a min filter of the dark channel, rows then columns */
+        float* tmp = (float*)malloc(m * sizeof(float));
+        int x, k;
+
+        if (!tmp) {
+            goto out;
+        }
+
+        for (y = 0; y < lh; y++) {
+            for (x = 0; x < lw; x++) {
+                float v = 1;
+
+                for (k = x - r < 0 ? 0 : x - r; k <= x + r && k < lw; k++) {
+                    v = dk[(size_t)y * lw + k] < v ? dk[(size_t)y * lw + k] : v;
+                }
+
+                tmp[(size_t)y * lw + x] = v;
+            }
+        }
+
+        for (y = 0; y < lh; y++) {
+            for (x = 0; x < lw; x++) {
+                float v = 1;
+
+                for (k = y - r < 0 ? 0 : y - r; k <= y + r && k < lh; k++) {
+                    v = tmp[(size_t)k * lw + x] < v ? tmp[(size_t)k * lw + x] : v;
+                }
+
+                dk[(size_t)y * lw + x] = v;
+            }
+        }
+
+        free(tmp);
+    }
+
+    /* the haze colour: the mean of the image where the dark channel is
+     * brightest (its top 0.2%) */
+    {
+        int hist[256] = {0}, k, thr;
+        size_t cnt = 0;
+        double acc[3] = {0, 0, 0}, nn = 0;
+
+        for (i = 0; i < m; i++) {
+            hist[(int)(dk[i] * 255)]++;
+        }
+
+        for (k = 255; k > 0 && cnt * 500 < m; k--) {
+            cnt += hist[k];
+        }
+
+        thr = k;
+
+        for (y = 0; y < H; y += s) {
+            int x;
+
+            for (x = 0; x < W; x += s) {
+                if ((int)(dk[(size_t)(y / s) * lw + x / s] * 255) >= thr) {
+                    uint32_t p = img->px[(size_t)y * W + x];
+                    acc[0] += ((p >> 16) & 255) / 255.0;
+                    acc[1] += ((p >> 8) & 255) / 255.0;
+                    acc[2] += (p & 255) / 255.0;
+                    nn++;
+                }
+            }
+        }
+
+        if (nn > 0) {
+            for (k = 0; k < 3; k++) {
+                A[k] = (float)(acc[k] / nn);
+                A[k] = A[k] < 0.3f ? 0.3f : A[k];
+            }
+        }
+    }
+
+    /* the haze's share: 1 - dark channel of I / A (the min over channels of
+     * the shrunk dark channel / the haze colour, a close bound), smoothed */
+    {
+        float am = A[0] < A[1] ? (A[0] < A[2] ? A[0] : A[2]) : (A[1] < A[2] ? A[1] : A[2]);
+        float w = 0.95f * (amount > 0 ? amount : -amount);
+
+        for (i = 0; i < m; i++) {
+            float d = dk[i] / am;
+            dk[i] = 1 - w * (d > 1 ? 1 : d);
+        }
+
+        guided(gr, dk, lw, lh, r * 3, 1e-3f, t);
+    }
+
+    #pragma omp parallel for schedule(static) if (PZ_PAR(n))
+
+    for (y = 0; y < H; y++) {
+        int x, c;
+
+        for (x = 0; x < W; x++) {
+            size_t j = (size_t)y * W + x;
+            uint32_t p = img->px[j];
+            float tt = up_at(t, lw, lh, s, x, y), v[3], o[3];
+
+            tt = tt < 0.1f ? 0.1f : tt > 1 ? 1 : tt;
+            v[0] = ((p >> 16) & 255) / 255.f;
+            v[1] = ((p >> 8) & 255) / 255.f;
+            v[2] = (p & 255) / 255.f;
+
+            for (c = 0; c < 3; c++) {
+                if (amount > 0) {
+                    o[c] = (v[c] - A[c]) / tt + A[c];
+                } else {
+                    o[c] = v[c] * tt + A[c] * (1 - tt);
+                }
+
+                o[c] = o[c] < 0 ? 0 : o[c] > 1 ? 1 : o[c];
+            }
+
+            img->px[j] = (p & 0xFF000000u) | ((uint32_t)lrintf(o[0] * 255) << 16) |
+                         ((uint32_t)lrintf(o[1] * 255) << 8) | (uint32_t)lrintf(o[2] * 255);
+        }
+    }
+
+out:
+    free(dk);
+    free(gr);
+    free(t);
+}
+
+static void clarity(pz_image* img, float amount) {
+    const int W = img->w, H = img->h;
+    const size_t n = (size_t)W * H;
+    int s = (W > H ? W : H) / 640, lw, lh, r, y;
+    float* lo, *base;
+    size_t m;
+
+    s = s < 1 ? 1 : s;
+    lw = (W + s - 1) / s;
+    lh = (H + s - 1) / s;
+    m = (size_t)lw * lh;
+    lo = (float*)calloc(m, sizeof(float));
+    base = (float*)malloc(m * sizeof(float));
+
+    if (!lo || !base) {
+        goto out;
+    }
+
+    for (y = 0; y < H; y++) {
+        int x;
+
+        for (x = 0; x < W; x++) {
+            uint32_t p = img->px[(size_t)y * W + x];
+            int bw = (x / s + 1) * s > W ? W - (x / s) * s : s, bh = (y / s + 1) * s > H ? H - (y / s) * s : s;
+            lo[(size_t)(y / s) * lw + x / s] += (0.299f * ((p >> 16) & 255) + 0.587f * ((p >> 8) & 255) +
+                                                 0.114f * (p & 255)) / 255.f / (float)(bw * bh);
+        }
+    }
+
+    /* the base: smooth within regions, keeping edges (eps ~ a tenth of the range) */
+    r = (int)lrintf(0.02f * (lw > lh ? lw : lh));
+    r = r < 2 ? 2 : r;
+    guided(lo, lo, lw, lh, r, 0.01f, base);
+
+    #pragma omp parallel for schedule(static) if (PZ_PAR(n))
+
+    for (y = 0; y < H; y++) {
+        int x, c;
+
+        for (x = 0; x < W; x++) {
+            size_t j = (size_t)y * W + x;
+            uint32_t p = img->px[j];
+            float v[3] = {((p >> 16) & 255) / 255.f, ((p >> 8) & 255) / 255.f, (p & 255) / 255.f};
+            float L = 0.299f * v[0] + 0.587f * v[1] + 0.114f * v[2];
+            float B = up_at(base, lw, lh, s, x, y), d = L - B, w = 4 * L * (1 - L), add;
+
+            add = amount * 1.5f * d * w;
+
+            for (c = 0; c < 3; c++) {
+                float o = v[c] + add;
+                v[c] = o < 0 ? 0 : o > 1 ? 1 : o;
+            }
+
+            img->px[j] = (p & 0xFF000000u) | ((uint32_t)lrintf(v[0] * 255) << 16) |
+                         ((uint32_t)lrintf(v[1] * 255) << 8) | (uint32_t)lrintf(v[2] * 255);
+        }
+    }
+
+out:
+    free(lo);
+    free(base);
+}
+
+static void vibrance(pz_image* img, float amount) {
+    const size_t n = (size_t)img->w * img->h;
+    ptrdiff_t i;
+
+    #pragma omp parallel for schedule(static) if (PZ_PAR(n))
+
+    for (i = 0; i < (ptrdiff_t)n; i++) {
+        uint32_t p = img->px[i];
+        float r = ((p >> 16) & 255) / 255.f, g = ((p >> 8) & 255) / 255.f, b = (p & 255) / 255.f;
+        float mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        float sat = mx > 0 ? (mx - mn) / mx : 0, L = 0.299f * r + 0.587f * g + 0.114f * b, k, o[3];
+        int c;
+
+        if (amount > 0) {
+            /* weak colour gains most; skin (r > g > b, warm and not too
+             * saturated) about a third */
+            k = amount * (1 - sat) * (1 - sat) * 1.2f;
+
+            if (r > g && g > b && sat < 0.6f) {
+                k *= 0.35f;
+            }
+        } else {
+            k = amount * (0.5f + 0.5f * sat);
+        }
+
+        o[0] = L + (r - L) * (1 + k);
+        o[1] = L + (g - L) * (1 + k);
+        o[2] = L + (b - L) * (1 + k);
+
+        for (c = 0; c < 3; c++) {
+            o[c] = o[c] < 0 ? 0 : o[c] > 1 ? 1 : o[c];
+        }
+
+        img->px[i] = (p & 0xFF000000u) | ((uint32_t)lrintf(o[0] * 255) << 16) |
+                     ((uint32_t)lrintf(o[1] * 255) << 8) | (uint32_t)lrintf(o[2] * 255);
+    }
+}
+
+void pz_presence(pz_image* img, float vib, float clar, float haze) {
+    if (!img->px || img->w < 4 || img->h < 4) {
+        return;
+    }
+
+    /* dehaze first: it sets the contrast the other two build on */
+    if (fabsf(haze) > 0.005f) {
+        dehaze(img, haze < -1 ? -1 : haze > 1 ? 1 : haze);
+    }
+
+    if (fabsf(clar) > 0.005f) {
+        clarity(img, clar < -1 ? -1 : clar > 1 ? 1 : clar);
+    }
+
+    if (fabsf(vib) > 0.005f) {
+        vibrance(img, vib < -1 ? -1 : vib > 1 ? 1 : vib);
+    }
+}

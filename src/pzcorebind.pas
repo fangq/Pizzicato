@@ -92,6 +92,7 @@ procedure pz_warm(img: Ppz_image); cdecl; external;
 procedure pz_sharpen(img: Ppz_image; amount, radius: cfloat); cdecl; external;
 procedure pz_softfocus(img: Ppz_image; amount: cfloat); cdecl; external;
 procedure pz_hdr(img: Ppz_image; amount: cfloat); cdecl; external;
+procedure pz_presence(img: Ppz_image; vib, clar, haze: cfloat); cdecl; external;
 procedure pz_wb(img: Ppz_image; kelvin, tint, k0, t0: cfloat); cdecl; external;
 procedure pz_wb_from_neutral(rgb: cuint32; k0, t0: cfloat; kelvin, tint: pcfloat);
   cdecl; external;
