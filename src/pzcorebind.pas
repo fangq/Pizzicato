@@ -98,6 +98,17 @@ procedure pz_wb_from_neutral(rgb: cuint32; k0, t0: cfloat; kelvin, tint: pcfloat
 procedure pz_wb_auto(img: Ppz_image; k0, t0: cfloat; kelvin, tint: pcfloat);
   cdecl; external;
 function pz_raw_asshot(path: PAnsiChar; kelvin, tint: pcfloat): cint; cdecl; external;
+
+const
+  PZ_LENS_DISTORTION = 1;
+  PZ_LENS_TCA = 2;
+  PZ_LENS_VIGNETTING = 4;
+
+function pz_lens_find(make, model, lens: PAnsiChar; name: PAnsiChar;
+  namelen: cint): cint;
+  cdecl; external;
+function pz_lens_correct(img: Ppz_image; make, model, lens: PAnsiChar;
+  focal, aperture: cfloat; what: cint): cint; cdecl; external;
 { merge 2..5 bracketed photos into an HDR DNG and/or a tone-mapped JPEG }
 function pz_hdr_merge(paths: PPAnsiChar; n: cint; out_dng, out_jpg: PAnsiChar;
   tone: cfloat; info: Ppz_merge_info): cint; cdecl; external;
@@ -130,6 +141,7 @@ uses
 {$linklib webp}
 {$linklib heif}
 {$linklib raw_r}
+{$linklib lensfun}
 {$linklib z}
 {$linklib gomp}
 {$linklib stdc++}

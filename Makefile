@@ -20,7 +20,7 @@ export AI MNN_DIR
 
 all: pizzicato
 
-core/libpzcore.a: core/pzcore.c core/pzcore.h
+core/libpzcore.a: core/pzcore.c core/pzmerge.c core/pzlens.c core/pzcore.h
 	$(MAKE) -C core libpzcore.a pzbench
 
 core/libpzai.a: FORCE
@@ -32,7 +32,11 @@ lib/libraw_r.so:
 	mkdir -p lib build
 	ln -sf /usr/lib/x86_64-linux-gnu/libraw_r.so.20 $@
 
-pizzicato: lib/libraw_r.so core/libpzcore.a core/libpzai.a src/*.pas src/*.inc src/pizzicato.lpr
+lib/liblensfun.so:
+	mkdir -p lib build
+	ln -sf /usr/lib/x86_64-linux-gnu/liblensfun.so.1 $@
+
+pizzicato: lib/libraw_r.so lib/liblensfun.so core/libpzcore.a core/libpzai.a src/*.pas src/*.inc src/pizzicato.lpr
 	$(FPC) $(FPCOPT) $(UNITS) -o$(CURDIR)/$@ src/pizzicato.lpr
 
 clean:

@@ -10,7 +10,7 @@ interface
 uses
   Classes, SysUtils, Forms, Controls, Graphics, StdCtrls, ExtCtrls, ComCtrls, Dialogs,
   LCLType, LCLIntf, IniFiles, Math, StrUtils, Menus, DateUtils, Clipbrd, LCLProc,
-  Buttons, ImgList, gdk2, ctypes,
+  Buttons, ImgList, gdk2, ctypes, Process,
   pzcorebind, pzini, pzrender, pzlibrary, pzviews, pzicons, pzai,
   pzsearch, pzfaces, pzcaption, pzmodels, md5;
 
@@ -156,6 +156,8 @@ type
     FLensMode: Boolean;  // the next click on the photo sets the lens blur's focus
     FWBPick: Boolean;    // the next click on the photo sets the white balance
     CbWB: TComboBox;
+    ChkLens: TCheckBox;
+    LblLensName: TLabel;
     FSam: TPzSam;
     FRmPts: array of Single;
     FRmLab: array of Integer;
@@ -189,6 +191,8 @@ type
     procedure LoadWB(var T: array of Integer);
     procedure WBChange(Sender: TObject);
     procedure WBPickClick(Sender: TObject);
+    procedure LensCorrClick(Sender: TObject);
+    procedure LoadLens;
     procedure SetDeblur(AOn: Boolean; Amount: Double);
     procedure UpdateStarButton;
     procedure LensTileClick(Sender: TObject);
@@ -1039,11 +1043,28 @@ begin
   P.Parent := TS;
   P.Align := alTop;
   P.Top := 1200;
-  P.Height := 64;
+  P.Height := 124;
   P.BevelOuter := bvNone;
   P.ParentColor := True;
   Y := 4;
   AddSlider(P, 'Fill Light', 0, 100, skFill, Y);
+  { lens corrections (lensfun): distortion, colour fringes, vignetting }
+  ChkLens := TCheckBox.Create(Self);
+  ChkLens.Parent := P;
+  ChkLens.SetBounds(10, Y, 230, 24);
+  ChkLens.Caption := 'Lens corrections';
+  ChkLens.Hint := 'Correct the lens'' distortion, colour fringes (lateral CA) and ' +
+    'vignetting, from the lensfun database';
+  ChkLens.ShowHint := True;
+  ChkLens.Font.Color := clPzHeader;
+  ChkLens.OnChange := @LensCorrClick;
+  LblLensName := TLabel.Create(Self);
+  LblLensName.Parent := P;
+  LblLensName.SetBounds(30, Y + 24, 250, 32);
+  LblLensName.AutoSize := False;
+  LblLensName.WordWrap := True;
+  LblLensName.Font.Color := clPzSub;
+  LblLensName.Font.Height := -11;
 
   { Tuning }
   TS := Pages.AddTabSheet;
@@ -2435,8 +2456,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s',
-            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s', [SRScale,
+            ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -3269,6 +3290,8 @@ begin
     end;
     if (CbWB <> nil) and (Cur <> nil) then
       LoadWB(T);
+    if (ChkLens <> nil) and (Cur <> nil) then
+      LoadLens;
     if PnlFace <> nil then
     begin
       PnlFace.Visible := (Cur <> nil) and FaceRestoreOf(Cur.Filters, DA);
@@ -3741,6 +3764,99 @@ begin
     else
       SetWB(8, Sliders[skWBTemp].Position, Sliders[skWBTint].Position);
   end;
+end;
+
+{ ---------------- lens corrections ---------------- }
+
+procedure TMainForm.LoadLens;
+var
+  C: TPzChain;
+  i: Integer;
+begin
+  ChkLens.Checked := False;
+  LblLensName.Caption := '';
+  C := ParseChain(Cur.Filters);
+  for i := 0 to High(C) do
+    if (C[i].Name = 'pzlens') and (Length(C[i].Args) >= 6) then
+    begin
+      ChkLens.Checked := True;
+      LblLensName.Caption := Format('%s at %.0f mm, f/%.1f',
+        [UnHexStr(C[i].Args[5]), FArg(C[i], 1), FArg(C[i], 2)]);
+    end;
+end;
+
+{ the lens: the EXIF LensModel, else what exiftool makes of the maker's own
+  lens code (Pentax keeps only a number); then lensfun's match. The step
+  keeps the match, so the thumbnails and the export need no lookup }
+procedure TMainForm.LensCorrClick(Sender: TObject);
+var
+  C: TPzChain;
+  i, k: Integer;
+  M: Tpz_meta;
+  Lens, Found: string;
+  Buf: array[0..255] of AnsiChar;
+  Has: Boolean;
+begin
+  if FUpdatingUI or (Cur = nil) then
+    Exit;
+  C := ParseChain(Cur.Filters);
+  Has := False;
+  for i := 0 to High(C) do
+    Has := Has or (C[i].Name = 'pzlens');
+  if Has = ChkLens.Checked then
+    Exit;
+  Cur.Folder.EnsureIni;
+  if not ChkLens.Checked then
+  begin
+    for i := High(C) downto 0 do
+      if C[i].Name = 'pzlens' then
+      begin
+        for k := i to High(C) - 1 do
+          C[k] := C[k + 1];
+        SetLength(C, Length(C) - 1);
+      end;
+  end
+  else
+  begin
+    FillChar(M, SizeOf(M), 0);
+    pz_probe(PAnsiChar(Cur.Path), @M);
+    Lens := Trim(StrPas(M.lens));
+    if Lens = '' then
+    begin
+      if RunCommand('exiftool', ['-s3', '-fast', '-LensID', Cur.Path],
+        Lens, [poNoConsole]) then
+        Lens := Trim(Lens)
+      else
+        Lens := '';
+    end;
+    Buf[0] := #0;
+    if (Lens = '') or (pz_lens_find(M.make, M.model, PAnsiChar(Lens),
+      @Buf[0], SizeOf(Buf)) <> 0) then
+    begin
+      FUpdatingUI := True;
+      ChkLens.Checked := False;
+      FUpdatingUI := False;
+      if Lens = '' then
+        LblLensName.Caption := 'The photo does not say which lens took it.'
+      else
+        LblLensName.Caption := Lens + ': not in the lensfun database.';
+      Exit;
+    end;
+    Found := StrPas(Buf);
+    k := 0;
+    while (k < Length(C)) and ((C[k].Name = 'pzdenoise') or (C[k].Name = 'pzdeblur')) do
+      Inc(k);
+    SetLength(C, Length(C) + 1);
+    for i := High(C) downto k + 1 do
+      C[i] := C[i - 1];
+    C[k] := MakeFilter('pzlens',
+      [IntToStr(PZ_LENS_DISTORTION or PZ_LENS_TCA or PZ_LENS_VIGNETTING),
+      FmtF(M.focal), FmtF(M.fnumber), HexStr(StrPas(M.make)),
+      HexStr(StrPas(M.model)), HexStr(Found)]);
+  end;
+  Cur.Filters := ChainToString(C);
+  EditsChanged(Cur);
+  LoadSlidersFromChain;
 end;
 
 procedure TMainForm.WBPickClick(Sender: TObject);

@@ -103,6 +103,18 @@ void pz_wb_from_neutral(uint32_t rgb, float k0, float t0, float* kelvin, float* 
 void pz_wb_auto(const pz_image* img, float k0, float t0, float* kelvin, float* tint);
 /* a raw's as-shot illuminant from its camera white balance; -1 if unknown */
 int  pz_raw_asshot(const char* path, float* kelvin, float* tint);
+/* ---- lens corrections from the lensfun database (pzlens.c) ---- */
+#define PZ_LENS_DISTORTION 1
+#define PZ_LENS_TCA        2
+#define PZ_LENS_VIGNETTING 4
+/* is the lens in the database? name: lensfun's model name for it (which
+ * pz_lens_correct finds again) */
+int  pz_lens_find(const char* make, const char* model, const char* lens, char* name, int namelen);
+/* correct img (upright, any size) for the lens at focal mm and f/aperture;
+ * what: PZ_LENS_* bits. Returns 0, or -1 when the lens is not known */
+int  pz_lens_correct(pz_image* img, const char* make, const char* model, const char* lens,
+                     float focal, float aperture, int what);
+
 /* the tone mapper behind it: from 8-bit sRGB px, or from linear RGB floats
  * lin3 (3 per pixel, may be far above 1), into out (W x H ARGB) */
 void pz_tonemap(const uint32_t* px, const float* lin3, int W, int H, float amount, uint32_t* out);

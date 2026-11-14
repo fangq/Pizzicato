@@ -27,6 +27,9 @@ function ChainZoomFactor(const Chain: TPzChain): Double;
 { Does the chain change the image geometry (crop/tilt)? }
 function ChainHasGeometry(const Chain: TPzChain): Boolean;
 function IsKnownFilter(const Name: string): Boolean;
+{ names inside a chain step (which must not hold ',' or ';'): as hex }
+function HexStr(const S: string): string;
+function UnHexStr(const S: string): string;
 
 implementation
 
@@ -38,6 +41,37 @@ begin
   Result := StrToIntDef('$' + S, 0);
 end;
 
+function HexStr(const S: string): string;
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := 1 to Length(S) do
+    Result := Result + IntToHex(Ord(S[i]), 2);
+end;
+
+function UnHexStr(const S: string): string;
+var
+  i: Integer;
+begin
+  Result := '';
+  i := 1;
+  while i < Length(S) do
+  begin
+    Result := Result + Chr(StrToIntDef('$' + Copy(S, i, 2), 32));
+    Inc(i, 2);
+  end;
+end;
+
+{ pzlens=1,<what>,<focal>,<f-number>,<make>,<model>,<lens> (names in hex):
+  lens corrections from lensfun, before any crop or straightening }
+procedure ApplyLens(var Img: Tpz_image; const F: TPzFilter);
+begin
+  if Length(F.Args) >= 6 then
+    pz_lens_correct(@Img, PAnsiChar(UnHexStr(F.Args[3])), PAnsiChar(UnHexStr(F.Args[4])),
+      PAnsiChar(UnHexStr(F.Args[5])), FArg(F, 1), FArg(F, 2), Round(FArg(F, 0, 7)));
+end;
+
 procedure RenderGeometry(var Img: Tpz_image; const Chain: TPzChain);
 var
   i: Integer;
@@ -45,6 +79,9 @@ var
 begin
   if Img.px = nil then
     Exit;
+  for i := 0 to High(Chain) do
+    if Chain[i].Name = 'pzlens' then
+      ApplyLens(Img, Chain[i]);
   for i := 0 to High(Chain) do
     if Chain[i].Name = 'tilt' then
       pz_tilt(@Img, FArg(Chain[i], 0) * PZ_TILT_MAX_DEG)
@@ -60,7 +97,8 @@ var
 begin
   G := nil;
   for i := 0 to High(Chain) do
-    if (Chain[i].Name = 'tilt') or (Chain[i].Name = 'crop64') then
+    if (Chain[i].Name = 'tilt') or (Chain[i].Name = 'crop64') or
+      (Chain[i].Name = 'pzlens') then
     begin
       SetLength(G, Length(G) + 1);
       G[High(G)] := Chain[i];
@@ -133,6 +171,8 @@ begin
     else if N = 'pzhdr' then
       pz_hdr(@Img, FArg(F, 0, 0.5))
     { white balance: pzwb=1,<mode>,<K>,<tint>,<as-shot K>,<as-shot tint> }
+    else if (N = 'pzlens') and not SkipGeometry then
+      ApplyLens(Img, F)
     else if N = 'pzwb' then
       pz_wb(@Img, FArg(F, 1, 6500), FArg(F, 2, 0), FArg(F, 3, 6500), FArg(F, 4, 0));
     { pzdenoise, pzdeblur, pzremove and pzlensblur (AI) are applied by their
@@ -172,7 +212,7 @@ begin
   case Name of
     'fill', 'finetune2', 'autolight', 'autocolor', 'enhance', 'sat', 'Boost', 'bw',
     'sepia', 'warm', 'unsharp2', 'tilt', 'crop64', 'pzbc', 'pzvignette',
-    'pzsoft', 'pzhdr', 'pzwb',
+    'pzsoft', 'pzhdr', 'pzwb', 'pzlens',
     'pzdenoise', 'pzdeblur', 'pzlensblur', 'pzsr':
       Result := True;
     else

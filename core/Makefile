@@ -1,8 +1,8 @@
 CC      ?= gcc
 CFLAGS  ?= -O3 -march=x86-64-v2 -fopenmp -fPIC -Wall -Wno-unused-result -Wno-format-truncation
-INCS     = -I../third_party/libraw-0.20.2-include
+INCS     = -I../third_party/libraw-0.20.2-include -I../third_party/lensfun-0.3.2-include
 LIBDIR   = /usr/lib/x86_64-linux-gnu
-LIBS     = -ljpeg -lpng16 -lgif -lwebp -lheif $(LIBDIR)/libraw_r.so.20 -lz -lm -lgomp -lstdc++
+LIBS     = -ljpeg -lpng16 -lgif -lwebp -lheif $(LIBDIR)/libraw_r.so.20 $(LIBDIR)/liblensfun.so.1 -lz -lm -lgomp -lstdc++
 
 # AI=1 builds libpzai.a from pzai.cpp against MNN (third_party/mnn, see
 # tools/fetch_mnn.sh); otherwise from pzai_stub.c, which reports no AI.
@@ -26,7 +26,10 @@ pzcore.o: pzcore.c pzcore.h
 pzmerge.o: pzmerge.c pzcore.h
 	$(CC) $(CFLAGS) $(INCS) -c $< -o $@
 
-libpzcore.a: pzcore.o pzmerge.o
+pzlens.o: pzlens.c pzcore.h
+	$(CC) $(CFLAGS) $(INCS) -c $< -o $@
+
+libpzcore.a: pzcore.o pzmerge.o pzlens.o
 	ar rcs $@ $^
 
 pzai_mnn.o: pzai.cpp pzai.h pzcore.h
