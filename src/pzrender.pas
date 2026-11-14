@@ -30,6 +30,10 @@ function IsKnownFilter(const Name: string): Boolean;
 { names inside a chain step (which must not hold ',' or ';'): as hex }
 function HexStr(const S: string): string;
 function UnHexStr(const S: string): string;
+{ a tone curve's points "x:y/x:y/..." (0..255), sorted by x; False if fewer
+  than two }
+function ParseCurve(const S: string; out XS, YS: array of Single;
+  out N: Integer): Boolean;
 
 implementation
 
@@ -61,6 +65,58 @@ begin
     Result := Result + Chr(StrToIntDef('$' + Copy(S, i, 2), 32));
     Inc(i, 2);
   end;
+end;
+
+function ParseCurve(const S: string; out XS, YS: array of Single;
+  out N: Integer): Boolean;
+var
+  Parts: TStringArray;
+  i, j, c: Integer;
+  x, y: Single;
+begin
+  N := 0;
+  Parts := S.Split(['/']);
+  for i := 0 to High(Parts) do
+  begin
+    c := Pos(':', Parts[i]);
+    if (c = 0) or (N > High(XS)) then
+      Continue;
+    x := StrToFloatDef(Copy(Parts[i], 1, c - 1), -1);
+    y := StrToFloatDef(Copy(Parts[i], c + 1, MaxInt), -1);
+    if (x < 0) or (x > 255) or (y < 0) or (y > 255) then
+      Continue;
+    { insert in x order; a point at an x already there replaces it }
+    j := N;
+    while (j > 0) and (XS[j - 1] > x) do
+    begin
+      XS[j] := XS[j - 1];
+      YS[j] := YS[j - 1];
+      Dec(j);
+    end;
+    if (j > 0) and (XS[j - 1] = x) then
+    begin
+      YS[j - 1] := y;
+      for c := j to N - 1 do
+      begin
+        XS[c] := XS[c + 1];
+        YS[c] := YS[c + 1];
+      end;
+      Continue;
+    end;
+    XS[j] := x;
+    YS[j] := y;
+    Inc(N);
+  end;
+  Result := N >= 2;
+end;
+
+procedure ApplyCurve(var Img: Tpz_image; const F: TPzFilter);
+var
+  XS, YS: array[0..63] of Single;
+  N: Integer;
+begin
+  if (Length(F.Args) > 0) and ParseCurve(F.Args[0], XS, YS, N) then
+    pz_curve(@Img, @XS[0], @YS[0], N);
 end;
 
 { pzlens=1,<what>,<focal>,<f-number>,<make>,<model>,<lens> (names in hex):
@@ -170,6 +226,9 @@ begin
       pz_softfocus(@Img, FArg(F, 0, 0.5))
     else if N = 'pzhdr' then
       pz_hdr(@Img, FArg(F, 0, 0.5))
+    { a tone curve: pzcurve=1,<x:y/x:y/...> }
+    else if N = 'pzcurve' then
+      ApplyCurve(Img, F)
     { vibrance, clarity, dehaze: pzpres=1,<vib>,<clarity>,<dehaze> }
     else if N = 'pzpres' then
       pz_presence(@Img, FArg(F, 0), FArg(F, 1), FArg(F, 2))
@@ -215,7 +274,7 @@ begin
   case Name of
     'fill', 'finetune2', 'autolight', 'autocolor', 'enhance', 'sat', 'Boost', 'bw',
     'sepia', 'warm', 'unsharp2', 'tilt', 'crop64', 'pzbc', 'pzvignette',
-    'pzsoft', 'pzhdr', 'pzwb', 'pzlens', 'pzpres',
+    'pzsoft', 'pzhdr', 'pzwb', 'pzlens', 'pzpres', 'pzcurve',
     'pzdenoise', 'pzdeblur', 'pzlensblur', 'pzsr':
       Result := True;
     else

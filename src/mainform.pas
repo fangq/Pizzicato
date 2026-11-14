@@ -158,6 +158,7 @@ type
     CbWB: TComboBox;
     ChkLens: TCheckBox;
     LblLensName: TLabel;
+    Curve: TPzCurveEdit;
     FSam: TPzSam;
     FRmPts: array of Single;
     FRmLab: array of Integer;
@@ -192,6 +193,8 @@ type
     procedure WBChange(Sender: TObject);
     procedure WBPickClick(Sender: TObject);
     procedure LensCorrClick(Sender: TObject);
+    procedure CurveChange(Sender: TObject);
+    procedure CurveResetClick(Sender: TObject);
     procedure LoadLens;
     procedure SetDeblur(AOn: Boolean; Amount: Double);
     procedure UpdateStarButton;
@@ -1117,6 +1120,24 @@ begin
   Sliders[skVib].ShowHint := True;
   Sliders[skClar].ShowHint := True;
   Sliders[skHaze].ShowHint := True;
+  { the tone curve }
+  with TLabel.Create(Self) do
+  begin
+    Parent := SB;
+    SetBounds(10, Y, 150, 18);
+    Caption := 'Tone Curve';
+  end;
+  with AddButton(SB, 'Reset', 150, Y - 4, 94, @CurveResetClick, 'cancel') do
+    Hint := 'A straight line again (also: double-click the curve)';
+  Inc(Y, 26);
+  Curve := TPzCurveEdit.Create(Self);
+  Curve.Parent := SB;
+  Curve.SetBounds(8, Y, 236, 200);
+  Curve.Hint :=
+    'Click to add a point, drag to move it, drag it out (or right-click) to remove it';
+  Curve.ShowHint := True;
+  Curve.OnChange := @CurveChange;
+  Inc(Y, 210);
 
   { Effects }
   TS := Pages.AddTabSheet;
@@ -2466,8 +2487,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s',
-            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s', [SRScale,
+            ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -3226,7 +3247,7 @@ var
   Has: Boolean;
   DA, LX, LY: Double;
   DK: TPzAIKind;
-  SR: Integer;
+  SR, i: Integer;
   T: array[TSliderKind] of Integer;
 begin
   FUpdatingUI := True;
@@ -3308,6 +3329,13 @@ begin
       LoadWB(T);
     if (ChkLens <> nil) and (Cur <> nil) then
       LoadLens;
+    if (Curve <> nil) and (Cur <> nil) then
+    begin
+      Curve.Reset;
+      for i := 0 to High(C) do
+        if (C[i].Name = 'pzcurve') and (Length(C[i].Args) > 0) then
+          Curve.SetPoints(C[i].Args[0]);
+    end;
     if PnlFace <> nil then
     begin
       PnlFace.Visible := (Cur <> nil) and FaceRestoreOf(Cur.Filters, DA);
@@ -3784,6 +3812,52 @@ begin
     else
       SetWB(8, Sliders[skWBTemp].Position, Sliders[skWBTint].Position);
   end;
+end;
+
+{ ---------------- tone curve ---------------- }
+
+{ one curve step, changed in place where it is (else added at the end) }
+procedure TMainForm.CurveChange(Sender: TObject);
+var
+  C: TPzChain;
+  i, k, At: Integer;
+  S: string;
+begin
+  if FUpdatingUI or (Cur = nil) then
+    Exit;
+  Cur.Folder.EnsureIni;
+  S := Curve.GetPoints;
+  C := ParseChain(Cur.Filters);
+  At := -1;
+  for i := 0 to High(C) do
+    if C[i].Name = 'pzcurve' then
+      At := i;
+  if S = '' then
+  begin
+    if At < 0 then
+      Exit;
+    for k := At to High(C) - 1 do
+      C[k] := C[k + 1];
+    SetLength(C, Length(C) - 1);
+  end
+  else if At >= 0 then
+  begin
+    SetLength(C[At].Args, 1);
+    C[At].Args[0] := S;
+  end
+  else
+  begin
+    ChainAppend(C, MakeFilter('pzcurve', [S]));
+    Cur.Redo := '';
+  end;
+  Cur.Filters := ChainToString(C);
+  EditsChanged(Cur);
+end;
+
+procedure TMainForm.CurveResetClick(Sender: TObject);
+begin
+  Curve.Reset;
+  CurveChange(nil);
 end;
 
 { ---------------- lens corrections ---------------- }

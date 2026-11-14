@@ -4381,3 +4381,91 @@ void pz_presence(pz_image* img, float vib, float clar, float haze) {
         vibrance(img, vib < -1 ? -1 : vib > 1 ? 1 : vib);
     }
 }
+
+/* ---------------- tone curve ----------------
+ * a point curve through (x, y) in 0..255, monotone cubic (Fritsch-Carlson:
+ * no overshoot, never folds back), as a 256-entry table; applied to R, G
+ * and B alike */
+void pz_curve_lut(const float* xs, const float* ys, int n, uint8_t* lut) {
+    double d[64], m[64];
+    int i, k;
+
+    if (n < 2 || n > 64) {
+        for (i = 0; i < 256; i++) {
+            lut[i] = (uint8_t)i;
+        }
+
+        return;
+    }
+
+    for (k = 0; k < n - 1; k++) {
+        double dx = xs[k + 1] - xs[k];
+        d[k] = dx > 0 ? (ys[k + 1] - ys[k]) / dx : 0;
+    }
+
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+
+    for (k = 1; k < n - 1; k++) {
+        m[k] = d[k - 1] * d[k] <= 0 ? 0 : (d[k - 1] + d[k]) / 2;
+    }
+
+    for (k = 0; k < n - 1; k++) {
+        if (d[k] == 0) {
+            m[k] = m[k + 1] = 0;
+        } else {
+            double a = m[k] / d[k], b = m[k + 1] / d[k], h = a * a + b * b;
+
+            if (h > 9) {
+                double t = 3 / sqrt(h);
+                m[k] = t * a * d[k];
+                m[k + 1] = t * b * d[k];
+            }
+        }
+    }
+
+    for (i = 0; i < 256; i++) {
+        double v;
+
+        if (i <= xs[0]) {
+            v = ys[0];
+        } else if (i >= xs[n - 1]) {
+            v = ys[n - 1];
+        } else {
+            double h, t, t2, t3;
+
+            for (k = 0; k < n - 2 && i > xs[k + 1]; k++) {
+            }
+
+            h = xs[k + 1] - xs[k];
+            t = h > 0 ? (i - xs[k]) / h : 0;
+            t2 = t * t;
+            t3 = t2 * t;
+            v = (2 * t3 - 3 * t2 + 1) * ys[k] + (t3 - 2 * t2 + t) * h * m[k] + (-2 * t3 + 3 * t2) * ys[k + 1] +
+                (t3 - t2) * h * m[k + 1];
+        }
+
+        lut[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : lrint(v));
+    }
+}
+
+void pz_curve(pz_image* img, const float* xs, const float* ys, int n) {
+    pz_lut l;
+    uint8_t t[256];
+    int i, id = 1;
+
+    if (!img->px) {
+        return;
+    }
+
+    pz_curve_lut(xs, ys, n, t);
+
+    for (i = 0; i < 256; i++) {
+        id &= t[i] == i;
+        l.lut[0][i] = l.lut[1][i] = l.lut[2][i] = t[i];
+    }
+
+    if (!id) {
+        pz_apply_lut(img, &l);
+    }
+}

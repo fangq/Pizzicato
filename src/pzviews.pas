@@ -242,6 +242,35 @@ type
     property OnPick: TPzPhotoEvent read FOnPick write FOnPick;
   end;
 
+  { TPzCurveEdit: a tone curve: click to add a point, drag to move it, drag
+    it out of the box (or right-click it) to remove it, double-click for a
+    straight line again. OnChange while dragging and at the end. }
+
+  TPzCurveEdit = class(TCustomControl)
+  private
+    FX, FY: array of Integer;  // the points, 0..255, x increasing
+    FDrag: Integer;            // the point being dragged, -1 none
+    FOnChange: TNotifyEvent;
+    function ToCurve(PX, PY: Integer; out X, Y: Integer): Boolean;
+    function PointAt(PX, PY: Integer): Integer;
+    procedure Changed;
+  protected
+    procedure Paint; override;
+    procedure MouseDown(Button: TMouseButton; Shift: TShiftState;
+      X, Y: Integer); override;
+    procedure MouseMove(Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    procedure DblClick; override;
+  public
+    constructor Create(AOwner: TComponent); override;
+    procedure Reset;
+    { "x:y/x:y/..."; '' (or a straight line) is no curve }
+    function GetPoints: string;
+    procedure SetPoints(const S: string);
+    function IsIdentity: Boolean;
+    property OnChange: TNotifyEvent read FOnChange write FOnChange;
+  end;
+
   { TPzHistogram: Picasa's "Histogram & Camera Information" box }
 
   TPzHistogram = class(TCustomControl)
@@ -301,7 +330,7 @@ procedure DrawHiddenMark(C: TCanvas; X, Y, R: Integer);
 implementation
 
 uses
-  Math;
+  Math, pzrender;
 
 function ImageToBitmap(const Img: Tpz_image): TBitmap;
 var
@@ -2212,6 +2241,252 @@ begin
     Inc(Y, 15);
   end;
   C.Brush.Style := bsSolid;
+end;
+
+
+{ TPzCurveEdit }
+
+constructor TPzCurveEdit.Create(AOwner: TComponent);
+begin
+  inherited Create(AOwner);
+  Color := TColor($262626);
+  FDrag := -1;
+  Reset;
+end;
+
+procedure TPzCurveEdit.Reset;
+begin
+  SetLength(FX, 2);
+  SetLength(FY, 2);
+  FX[0] := 0;
+  FY[0] := 0;
+  FX[1] := 255;
+  FY[1] := 255;
+  Invalidate;
+end;
+
+function TPzCurveEdit.IsIdentity: Boolean;
+var
+  i: Integer;
+begin
+  for i := 0 to High(FX) do
+    if FX[i] <> FY[i] then
+      Exit(False);
+  Result := True;
+end;
+
+function TPzCurveEdit.GetPoints: string;
+var
+  i: Integer;
+begin
+  Result := '';
+  if IsIdentity then
+    Exit;
+  for i := 0 to High(FX) do
+  begin
+    if Result <> '' then
+      Result := Result + '/';
+    Result := Result + IntToStr(FX[i]) + ':' + IntToStr(FY[i]);
+  end;
+end;
+
+procedure TPzCurveEdit.SetPoints(const S: string);
+var
+  XS, YS: array[0..63] of Single;
+  N, i: Integer;
+begin
+  if (S = '') or not ParseCurve(S, XS, YS, N) then
+  begin
+    Reset;
+    Exit;
+  end;
+  SetLength(FX, N);
+  SetLength(FY, N);
+  for i := 0 to N - 1 do
+  begin
+    FX[i] := Round(XS[i]);
+    FY[i] := Round(YS[i]);
+  end;
+  Invalidate;
+end;
+
+{ the box: the client area less a margin of 6 }
+function TPzCurveEdit.ToCurve(PX, PY: Integer; out X, Y: Integer): Boolean;
+var
+  W, H: Integer;
+begin
+  W := Max(1, ClientWidth - 12);
+  H := Max(1, ClientHeight - 12);
+  X := Round((PX - 6) * 255 / W);
+  Y := Round((ClientHeight - 6 - PY) * 255 / H);
+  Result := (X >= -12) and (X <= 267) and (Y >= -12) and (Y <= 267);
+  X := EnsureRange(X, 0, 255);
+  Y := EnsureRange(Y, 0, 255);
+end;
+
+function TPzCurveEdit.PointAt(PX, PY: Integer): Integer;
+var
+  i, W, H, sx, sy: Integer;
+begin
+  W := Max(1, ClientWidth - 12);
+  H := Max(1, ClientHeight - 12);
+  for i := 0 to High(FX) do
+  begin
+    sx := 6 + FX[i] * W div 255;
+    sy := ClientHeight - 6 - FY[i] * H div 255;
+    if (Abs(sx - PX) <= 6) and (Abs(sy - PY) <= 6) then
+      Exit(i);
+  end;
+  Result := -1;
+end;
+
+procedure TPzCurveEdit.Changed;
+begin
+  Invalidate;
+  if Assigned(FOnChange) then
+    FOnChange(Self);
+end;
+
+procedure TPzCurveEdit.Paint;
+var
+  C: TCanvas;
+  W, H, i, x: Integer;
+  XS, YS: array[0..63] of Single;
+  L: array[0..255] of Byte;
+begin
+  C := Canvas;
+  C.Brush.Color := Color;
+  C.FillRect(ClientRect);
+  W := Max(1, ClientWidth - 12);
+  H := Max(1, ClientHeight - 12);
+  C.Pen.Color := TColor($3C3C3C);
+  for i := 1 to 3 do
+  begin
+    C.Line(6 + i * W div 4, 6, 6 + i * W div 4, 6 + H);
+    C.Line(6, 6 + i * H div 4, 6 + W, 6 + i * H div 4);
+  end;
+  C.Pen.Color := TColor($505050);
+  C.Brush.Style := bsClear;
+  C.Rectangle(6, 6, 6 + W + 1, 6 + H + 1);
+  C.Line(6, 6 + H, 6 + W, 6);
+  for i := 0 to High(FX) do
+  begin
+    XS[i] := FX[i];
+    YS[i] := FY[i];
+  end;
+  pz_curve_lut(@XS[0], @YS[0], Length(FX), @L[0]);
+  C.Pen.Color := TColor($F0F0F0);
+  C.Pen.Width := 2;
+  C.MoveTo(6, ClientHeight - 6 - L[0] * H div 255);
+  for x := 1 to W do
+    C.LineTo(6 + x, ClientHeight - 6 - L[Min(255, x * 255 div W)] * H div 255);
+  C.Pen.Width := 1;
+  C.Brush.Style := bsSolid;
+  C.Brush.Color := TColor($E8A040);
+  for i := 0 to High(FX) do
+    C.Ellipse(6 + FX[i] * W div 255 - 4, ClientHeight - 6 - FY[i] * H div 255 - 4,
+      6 + FX[i] * W div 255 + 5, ClientHeight - 6 - FY[i] * H div 255 + 5);
+end;
+
+procedure TPzCurveEdit.MouseDown(Button: TMouseButton; Shift: TShiftState;
+  X, Y: Integer);
+var
+  i, k, cx, cy: Integer;
+begin
+  inherited MouseDown(Button, Shift, X, Y);
+  if ssDouble in Shift then
+    Exit;
+  i := PointAt(X, Y);
+  if Button = mbRight then
+  begin
+    if (i > 0) and (i < High(FX)) then
+    begin
+      for k := i to High(FX) - 1 do
+      begin
+        FX[k] := FX[k + 1];
+        FY[k] := FY[k + 1];
+      end;
+      SetLength(FX, Length(FX) - 1);
+      SetLength(FY, Length(FY) - 1);
+      Changed;
+    end;
+    Exit;
+  end;
+  if Button <> mbLeft then
+    Exit;
+  if (i < 0) and ToCurve(X, Y, cx, cy) and (Length(FX) < 16) then
+  begin
+    { a new point, in x order (not on top of another one) }
+    i := 0;
+    while (i < Length(FX)) and (FX[i] < cx) do
+      Inc(i);
+    if (i < Length(FX)) and (FX[i] = cx) then
+      Exit;
+    SetLength(FX, Length(FX) + 1);
+    SetLength(FY, Length(FY) + 1);
+    for k := High(FX) downto i + 1 do
+    begin
+      FX[k] := FX[k - 1];
+      FY[k] := FY[k - 1];
+    end;
+    FX[i] := cx;
+    FY[i] := cy;
+    Changed;
+  end;
+  FDrag := i;
+end;
+
+procedure TPzCurveEdit.MouseMove(Shift: TShiftState; X, Y: Integer);
+var
+  cx, cy, k: Integer;
+  Inside: Boolean;
+begin
+  inherited MouseMove(Shift, X, Y);
+  if (FDrag < 0) or not (ssLeft in Shift) then
+    Exit;
+  Inside := ToCurve(X, Y, cx, cy);
+  { the ends move up and down only; the others stay between their neighbours }
+  if FDrag = 0 then
+    cx := 0
+  else if FDrag = High(FX) then
+    cx := 255
+  else
+  begin
+    if not Inside then
+    begin
+      { dragged out: removed }
+      for k := FDrag to High(FX) - 1 do
+      begin
+        FX[k] := FX[k + 1];
+        FY[k] := FY[k + 1];
+      end;
+      SetLength(FX, Length(FX) - 1);
+      SetLength(FY, Length(FY) - 1);
+      FDrag := -1;
+      Changed;
+      Exit;
+    end;
+    cx := EnsureRange(cx, FX[FDrag - 1] + 1, FX[FDrag + 1] - 1);
+  end;
+  if (cx = FX[FDrag]) and (cy = FY[FDrag]) then
+    Exit;
+  FX[FDrag] := cx;
+  FY[FDrag] := cy;
+  Changed;
+end;
+
+procedure TPzCurveEdit.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+begin
+  inherited MouseUp(Button, Shift, X, Y);
+  FDrag := -1;
+end;
+
+procedure TPzCurveEdit.DblClick;
+begin
+  inherited DblClick;
+  FDrag := -1;
+  Reset;
+  Changed;
 end;
 
 end.

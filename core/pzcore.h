@@ -94,6 +94,10 @@ void pz_softfocus(pz_image* img, float amount);
 void pz_vignette(pz_image* img, float amount);
 /* an HDR look: shadows up, highlights down, local detail kept; amount 0..1 */
 void pz_hdr(pz_image* img, float amount);
+/* a tone curve through n points (x, y in 0..255, x increasing): its table,
+ * and applied to R, G, B */
+void pz_curve_lut(const float* xs, const float* ys, int n, uint8_t* lut);
+void pz_curve(pz_image* img, const float* xs, const float* ys, int n);
 /* vibrance, clarity (midtone local contrast) and dehaze, each -1..1 */
 void pz_presence(pz_image* img, float vib, float clar, float haze);
 /* white balance: rebalance a photo shown for illuminant (k0 K, t0 tint) to
