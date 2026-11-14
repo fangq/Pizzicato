@@ -48,6 +48,10 @@ type
     Rotate: Integer;
     { display cache, main thread only }
     Bmp: TBitmap;
+    { a thumbnail decoded but not yet a bitmap: making one uploads it to the
+      X server, which over a remote display (x2go) is ~10 ms a thumbnail, so
+      the grid does that when the photo comes on screen (or when idle) }
+    Pend: Tpz_image;
     BmpSize: Integer;
     BmpEdits: string;    // Filters+Rotate the bitmap was rendered with
     BmpPending: Boolean; // set by main, cleared by worker when dropped
@@ -396,6 +400,7 @@ end;
 destructor TPzPhoto.Destroy;
 begin
   Bmp.Free;
+  pz_free(@Pend);
   inherited Destroy;
 end;
 
@@ -1480,6 +1485,7 @@ begin
             P.MTime := D.Entries[i].MTime;
             P.HasThumb := False;
             FreeAndNil(P.Bmp);
+            pz_free(@P.Pend);
             sqlite3_prepare_v2(FDB, 'UPDATE photos SET size=?,mtime=? WHERE id=?',
               -1, @St, nil);
             sqlite3_bind_int64(St, 1, P.Size);

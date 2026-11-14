@@ -455,6 +455,14 @@ end;
 
 { TMainForm }
 
+{ a main-thread step that took long enough to stall scrolling ($PZ_STARTLOG) }
+procedure SlowLog(const What: string; T0: Double);
+begin
+  if (NowSeconds - T0) * 1000 >
+    StrToIntDef(GetEnvironmentVariable('PZ_SLOW_MS'), 15) then
+    SLog(Format('slow on the UI thread: %s %.0f ms', [What, (NowSeconds - T0) * 1000]));
+end;
+
 procedure SLog(const S: string);
 begin
   if GetEnvironmentVariable('PZ_STARTLOG') <> '' then
@@ -1308,17 +1316,14 @@ end;
 { ---------------- library events ---------------- }
 
 procedure TMainForm.LibResult(R: TPzResult);
-var
-  B: TBitmap;
 begin
   case R.Kind of
     jkThumb:
       if R.OK and (R.Img.px <> nil) then
       begin
-        B := ImageToBitmap(R.Img);
         R.Photo.BmpSize := R.Size;
         R.Photo.BmpEdits := R.Edits + '|' + IntToStr(R.Rotate);
-        Grid.ThumbArrived(R.Photo, B);
+        Grid.ThumbArrived(R.Photo, R.Img); // takes R.Img
         if FEditMode then
         begin
           Strip.Invalidate;
@@ -2180,7 +2185,7 @@ begin
     RenderCurrent
   else
   begin
-    Viewer.SetPlaceholder(P.Bmp);
+    Viewer.SetPlaceholder(PzEnsureBmp(P));
     if P.Bmp = nil then
     begin
       P.WantEpoch := Lib.Epoch;
@@ -2397,8 +2402,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s',
-            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s', [SRScale,
+            ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -4145,7 +4150,9 @@ end;
 procedure TMainForm.TmrStatusTimer(Sender: TObject);
 var
   S: string;
+  T0, T1: Double;
 begin
+  T1 := NowSeconds;
   S := '';
   if Lib.ScanBusy then
     S := 'Scanning folders… ';
@@ -4162,7 +4169,9 @@ begin
     FEditMode then
   begin
     FaceIdx.Changed := False;
+    T0 := NowSeconds;
     RebuildPeople;
+    SlowLog('RebuildPeople', T0);
   end;
   if (ClipIdx <> nil) and (ClipIdx.Total > 0) and (ClipIdx.Indexed < ClipIdx.Total) then
     S := S + Format('  Indexing for smart search %d / %d',
@@ -4175,12 +4184,21 @@ begin
   { new captions join the search now and then }
   if (CapIdx <> nil) and (CapIdx.Added <> FCapSeen) and
     ((FCapSeen = 0) or (FPeopleTick mod 30 = 0)) and not FEditMode then
+  begin
+    T0 := NowSeconds;
     LoadCaptions;
+    SlowLog('LoadCaptions', T0);
+  end;
   if Grid.SmartOn then
     S := S + Format('  Smart search: %d photos', [FSmartN]);
   LblStatus.Caption := S;
   if FTreeDirty and not Lib.ScanBusy then
+  begin
+    T0 := NowSeconds;
     RebuildTree;
+    SlowLog('RebuildTree', T0);
+  end;
+  SlowLog('status timer', T1);
 end;
 
 procedure TMainForm.FormClose(Sender: TObject; var CloseAction: TCloseAction);

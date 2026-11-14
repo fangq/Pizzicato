@@ -52,7 +52,13 @@ type
     FLruClock: Int64;
     FBitmapCount: Integer;
     FLastTop: TPzFolder;
+    FPaintPixels: Int64;
+    FTmrUpload: TTimer;
+    FLastPaint: Double;
+    procedure UploadTimer(Sender: TObject);
+    function OnScreen(P: TPzPhoto; out R: TRect): Boolean;
     procedure ScrollChange(Sender: TObject);
+    function ShownIndex(P: TPzPhoto): Integer;
     procedure SetThumbSize(AValue: Integer);
     procedure SetStarOnly(AValue: Boolean);
     procedure SetShowHidden(AValue: Boolean);
@@ -84,8 +90,12 @@ type
     procedure SelectAllInFolder(F: TPzFolder);
     function OrderKey(P: TPzPhoto): Int64;
     procedure SetFolderIcon(B: TBitmap);
-    procedure ThumbArrived(P: TPzPhoto; Bmp: TBitmap);
+    { a thumbnail for P: a bitmap now when it is on screen (or the grid is
+      not shown), else kept decoded until it is; takes Img's pixels }
+    procedure ThumbArrived(P: TPzPhoto; var Img: Tpz_image);
     function TopFolder: TPzFolder;
+    { pixels painted so far (the clip areas): what a remote display is sent }
+    property PaintPixels: Int64 read FPaintPixels;
     function IsShown(P: TPzPhoto): Boolean;
     procedure SelectionList(L: TList);
     function NextPhoto(P: TPzPhoto; Delta: Integer): TPzPhoto;
@@ -276,6 +286,14 @@ type
   end;
 
 function ImageToBitmap(const Img: Tpz_image): TBitmap;
+
+var
+  { bitmaps made from images so far: each is an upload to the X server }
+  PzUploads: Int64 = 0;
+
+{ the photo's thumbnail as a bitmap (made from its decoded thumbnail when
+  there is only that); nil when there is none }
+function PzEnsureBmp(P: TPzPhoto): TBitmap;
 procedure DrawStar(C: TCanvas; X, Y, R: Integer);
 { a crossed-out eye: the photo is hidden (shown only with 'show hidden') }
 procedure DrawHiddenMark(C: TCanvas; X, Y, R: Integer);
@@ -289,6 +307,7 @@ function ImageToBitmap(const Img: Tpz_image): TBitmap;
 var
   Raw: TRawImage;
 begin
+  Inc(PzUploads);
   Result := TBitmap.Create;
   if (Img.px = nil) or (Img.w <= 0) or (Img.h <= 0) then
     Exit;
@@ -297,6 +316,16 @@ begin
   Raw.Data := PByte(Img.px);
   Raw.DataSize := PtrUInt(Img.w) * PtrUInt(Img.h) * 4;
   Result.LoadFromRawImage(Raw, False);
+end;
+
+function PzEnsureBmp(P: TPzPhoto): TBitmap;
+begin
+  if (P.Bmp = nil) and (P.Pend.px <> nil) then
+  begin
+    P.Bmp := ImageToBitmap(P.Pend);
+    pz_free(@P.Pend);
+  end;
+  Result := P.Bmp;
 end;
 
 procedure DrawHiddenMark(C: TCanvas; X, Y, R: Integer);
@@ -349,6 +378,10 @@ begin
   Color := clPzBack;
   TabStop := True;
   DoubleBuffered := True;
+  FTmrUpload := TTimer.Create(Self);
+  FTmrUpload.Enabled := False;
+  FTmrUpload.Interval := 40;
+  FTmrUpload.OnTimer := @UploadTimer;
   FScroll := TScrollBar.Create(Self);
   FScroll.Kind := sbVertical;
   FScroll.Align := alRight;
@@ -576,7 +609,7 @@ begin
   begin
     F := TPzFolder(FLib.Folders[i]);
     for k := 0 to F.Count - 1 do
-      if F.Photo(k).Bmp <> nil then
+      if (F.Photo(k).Bmp <> nil) or (F.Photo(k).Pend.px <> nil) then
       begin
         if n >= Length(Stamps) then
           SetLength(Stamps, n * 2 + 256);
@@ -600,10 +633,13 @@ begin
     for k := 0 to F.Count - 1 do
     begin
       P := F.Photo(k);
-      if P.Bmp <> nil then
+      if (P.Bmp <> nil) or (P.Pend.px <> nil) then
       begin
         if P.LruStamp < Cut then
-          FreeAndNil(P.Bmp)
+        begin
+          FreeAndNil(P.Bmp);
+          pz_free(@P.Pend);
+        end
         else
           Inc(FBitmapCount);
       end;
@@ -611,19 +647,127 @@ begin
   end;
 end;
 
-procedure TPzGrid.ThumbArrived(P: TPzPhoto; Bmp: TBitmap);
+{ is P's cell (partly) on screen? R: the cell, in window coordinates }
+function TPzGrid.OnScreen(P: TPzPhoto; out R: TRect): Boolean;
 begin
-  if P.Bmp = nil then
-    Inc(FBitmapCount);
-  P.Bmp.Free;
-  P.Bmp := Bmp;
+  R := Rect(0, 0, 0, 0);
+  if not PhotoVisible(P) then
+    Exit(False);
+  R := CellRect(P.Folder, ShownIndex(P));
+  OffsetRect(R, 0, -FScrollY);
+  InflateRect(R, 5, 5);
+  Result := (R.Bottom > 0) and (R.Top < ClientHeight);
+end;
+
+procedure TPzGrid.ThumbArrived(P: TPzPhoto; var Img: Tpz_image);
+var
+  R: TRect;
+begin
+  FreeAndNil(P.Bmp);
+  pz_free(@P.Pend);
   Inc(FLruClock);
   P.LruStamp := FLruClock;
+  Inc(FBitmapCount);
   if FBitmapCount > MAX_BITMAPS + 200 then
     EvictBitmaps;
-  { cheap: only repaint when the photo is on screen }
-  if Visible and PhotoVisible(P) then
-    Invalidate;
+  { on screen: a bitmap now, and only its cell repainted (a whole repaint
+    per arriving thumbnail is free locally, but over a remote display each
+    one is encoded and sent). Off screen (the prefetched rows): kept decoded,
+    uploaded when it comes on screen or when the grid is idle }
+  if not (Visible and HandleAllocated) then
+  begin
+    P.Bmp := ImageToBitmap(Img);
+    pz_free(@Img);
+    Exit;
+  end;
+  if OnScreen(P, R) then
+  begin
+    P.Bmp := ImageToBitmap(Img);
+    pz_free(@Img);
+    InvalidateRect(Handle, @R, False);
+  end
+  else
+  begin
+    P.Pend := Img;
+    PzInit(Img);
+    FTmrUpload.Enabled := True;
+  end;
+end;
+
+{ idle: upload a few of the decoded thumbnails nearest the view (within a
+  screen above and below), so a short scroll finds them on the server;
+  never while the grid is being scrolled or painted }
+procedure TPzGrid.UploadTimer(Sender: TObject);
+var
+  i, k, idx, n, j, FirstRow, LastRow, Y0, Y1: Integer;
+  F: TPzFolder;
+  P: TPzPhoto;
+  More: Boolean;
+begin
+  if (FLib = nil) or not Visible then
+  begin
+    FTmrUpload.Enabled := False;
+    Exit;
+  end;
+  if NowSeconds - FLastPaint < 0.15 then
+    Exit;
+  Y0 := FScrollY - ClientHeight;
+  Y1 := FScrollY + 2 * ClientHeight;
+  n := 0;
+  More := False;
+  for i := 0 to FShown.Count - 1 do
+  begin
+    F := TPzFolder(FShown[i]);
+    if (F.Top + F.Height < Y0) or (F.Top > Y1) then
+      Continue;
+    FirstRow := Max(0, (Y0 - F.Top - HEADER_H) div FCell);
+    LastRow := (Y1 - F.Top - HEADER_H) div FCell;
+    idx := -1;
+    for k := 0 to F.Count - 1 do
+    begin
+      P := F.Photo(k);
+      if not IsShown(P) then
+        Continue;
+      Inc(idx);
+      j := idx div FCols;
+      if j < FirstRow then
+        Continue;
+      if j > LastRow then
+        Break;
+      if (P.Bmp = nil) and (P.Pend.px <> nil) then
+      begin
+        if n >= 3 then
+        begin
+          More := True;
+          Break;
+        end;
+        PzEnsureBmp(P);
+        Inc(n);
+      end;
+    end;
+    if More then
+      Break;
+  end;
+  FTmrUpload.Enabled := More;
+end;
+
+{ the photo's place among its folder's shown photos }
+function TPzGrid.ShownIndex(P: TPzPhoto): Integer;
+var
+  k: Integer;
+  F: TPzFolder;
+begin
+  F := P.Folder;
+  if not (FStarOnly or FPersonOnly or not F.FilterAll or not FShowHidden) then
+    Exit(P.Index);
+  Result := 0;
+  for k := 0 to F.Count - 1 do
+  begin
+    if F.Photo(k) = P then
+      Exit;
+    if IsShown(F.Photo(k)) then
+      Inc(Result);
+  end;
 end;
 
 procedure TPzGrid.Paint;
@@ -640,6 +784,9 @@ var
   Prefetch: Integer;
 begin
   C := Canvas;
+  FLastPaint := NowSeconds;
+  with C.ClipRect do
+    Inc(FPaintPixels, Int64(Right - Left) * (Bottom - Top));
   C.Brush.Color := clPzBack;
   C.FillRect(ClientRect);
   if (FLib = nil) or (FShown.Count = 0) then
@@ -725,7 +872,8 @@ begin
         R := CellRect(F, idx);
         OffsetRect(R, 0, -FScrollY);
         Key := P.EditKey;
-        if (P.Bmp = nil) or (P.BmpSize <> FThumbSize) or (P.BmpEdits <> Key) then
+        if ((P.Bmp = nil) and (P.Pend.px = nil)) or (P.BmpSize <> FThumbSize) or
+          (P.BmpEdits <> Key) then
         begin
           P.WantEpoch := FLib.Epoch;
           if not P.BmpPending and not P.Failed then
@@ -733,6 +881,7 @@ begin
         end;
         if (R.Bottom < 0) or (R.Top > ClientHeight) then
           Continue;
+        PzEnsureBmp(P); // on screen: upload it now
         if P.Selected then
         begin
           C.Brush.Color := clPzSel;
@@ -1126,8 +1275,8 @@ begin
       if R.Top >= FScrollY + ClientHeight then
         Break;
       Inc(Total);
-      if P.Failed or ((P.Bmp <> nil) and (P.BmpSize = FThumbSize) and
-        (P.BmpEdits = P.EditKey)) then
+      if P.Failed or (((P.Bmp <> nil) or (P.Pend.px <> nil)) and
+        (P.BmpSize = FThumbSize) and (P.BmpEdits = P.EditKey)) then
         Inc(Ready);
     end;
   end;
@@ -1819,6 +1968,7 @@ begin
     if X > ClientWidth then
       Break;
     P := FFolder.Photo(i);
+    PzEnsureBmp(P);
     R := Rect(X, 4, X + S, 4 + S);
     if P = FCurrent then
     begin
@@ -1928,6 +2078,7 @@ begin
     if X > ClientWidth then
       Break;
     P := TPzPhoto(FPhotos[i]);
+    PzEnsureBmp(P);
     R := Rect(X, 5, X + S, 5 + S);
     if P.Bmp <> nil then
     begin

@@ -433,6 +433,8 @@ var
   F: TPzFolder;
   Lat: array[0..63] of Double;
   Sum, Mx: Double;
+  Px0, Up0, U1: Int64;
+  UpReady: Double;
   P: TPzPhoto;
   Img: Tpz_image;
   M: Tpz_meta;
@@ -555,15 +557,20 @@ begin
   { 3. jump-scrolling through the whole library }
   for k := 0 to 1 do
   begin
+    Px0 := Grid.PaintPixels;
+    Up0 := PzUploads;
+    UpReady := 0;
     n := 0;
     Sum := 0;
     Mx := 0;
     for i := 1 to 16 do
     begin
       Pos0 := Grid.TotalHeight * i / 17;
+      U1 := PzUploads;
       Grid.SetScrollY(Round(Pos0));
       Grid.Repaint;
       BenchWait(BC_VISIBLE, 300, E);
+      UpReady := UpReady + (PzUploads - U1);
       Grid.VisibleReady(Tot, Rdy);
       Lat[n] := E * 1000;
       Sum := Sum + E * 1000;
@@ -571,8 +578,9 @@ begin
       Inc(n);
     end;
     if k = 0 then
-      BLog(Format('jump-scroll x%d (thumbs from DB or generated): mean %.1f ms, median %.1f ms, max %.1f ms',
-        [n, Sum / n, Median(Lat, n), Mx]))
+      BLog(Format('jump-scroll x%d (thumbs from DB or generated): mean %.1f ms, median %.1f ms, max %.1f ms; painted %.1f screens, uploaded %.0f thumbnails per jump, %.0f before the screen was complete',
+        [n, Sum / n, Median(Lat, n), Mx, (Grid.PaintPixels - Px0) / n / Max(1.0, Grid.ClientWidth * Double(Grid.ClientHeight)),
+        (PzUploads - Up0) / n, UpReady / n]))
     else
       BLog(Format('jump-scroll x%d revisit (bitmaps in memory):    mean %.1f ms, median %.1f ms, max %.1f ms',
         [n, Sum / n, Median(Lat, n), Mx]));
@@ -613,6 +621,12 @@ begin
   BLog(Format('thumb size 160->256: %d thumbs ready in %.1f ms', [Tot, E * 1000]));
   TrkSize.Position := 160;
   BenchWait(BC_VISIBLE, 300, E);
+  if GetEnvironmentVariable('PZ_BENCH_ONLY') = 'grid' then
+  begin
+    BLog('bench done'); // PZ_BENCH_ONLY=grid: just the album grid
+    Close;
+    Exit;
+  end;
   { 6. viewer }
   F := FindFolder(Lib, 'K5', 25, 1);
   if F <> nil then
