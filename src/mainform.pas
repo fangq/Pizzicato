@@ -10,7 +10,7 @@ interface
 uses
   Classes, SysUtils, Forms, Controls, Graphics, StdCtrls, ExtCtrls, ComCtrls, Dialogs,
   LCLType, LCLIntf, IniFiles, Math, StrUtils, Menus, DateUtils, Clipbrd, LCLProc,
-  Buttons, ImgList, gdk2,
+  Buttons, ImgList, gdk2, ctypes,
   pzcorebind, pzini, pzrender, pzlibrary, pzviews, pzicons, pzai,
   pzsearch, pzfaces, pzcaption, pzmodels, md5;
 
@@ -27,7 +27,7 @@ type
   TSliderKind = (skFill, skTilt, skTFill, skTHigh, skTShadow, skTTemp,
     skBright, skContrast,
     skSharpen, skSat, skBoost, skSoft, skVignette, skHDR, skDenoise,
-    skDeblur, skLens, skFace);
+    skDeblur, skLens, skFace, skWBTemp, skWBTint);
 
   { TMainForm }
 
@@ -154,6 +154,8 @@ type
     LblRemove: TLabel;
     FRemoveMode: Boolean;
     FLensMode: Boolean;  // the next click on the photo sets the lens blur's focus
+    FWBPick: Boolean;    // the next click on the photo sets the white balance
+    CbWB: TComboBox;
     FSam: TPzSam;
     FRmPts: array of Single;
     FRmLab: array of Integer;
@@ -182,6 +184,11 @@ type
     procedure FaceTileClick(Sender: TObject);
     procedure FaceOffClick(Sender: TObject);
     procedure SetFaceRestore(AOn: Boolean; Strength: Double);
+    procedure AsShotWB(P: TPzPhoto; out K0, T0: Single);
+    procedure SetWB(Mode: Integer; K, T: Single);
+    procedure LoadWB(var T: array of Integer);
+    procedure WBChange(Sender: TObject);
+    procedure WBPickClick(Sender: TObject);
     procedure SetDeblur(AOn: Boolean; Amount: Double);
     procedure UpdateStarButton;
     procedure LensTileClick(Sender: TObject);
@@ -1043,16 +1050,42 @@ begin
   TS.Caption := 'Tuning';
   TabIcon('tab_tuning');
   TabTuning := TS;
+  { scrolls when the window is too short for all of it }
+  SB := TScrollBox.Create(Self);
+  SB.Parent := TS;
+  SB.Align := alClient;
+  SB.BorderStyle := bsNone;
+  SB.HorzScrollBar.Visible := False;
+  SB.VertScrollBar.Tracking := True;
+  SB.ParentColor := True;
   Y := 8;
-  AddSlider(TS, 'Fill Light', 0, 100, skTFill, Y);
-  AddSlider(TS, 'Highlights', 0, 100, skTHigh, Y);
-  AddSlider(TS, 'Shadows', 0, 100, skTShadow, Y);
-  AddSlider(TS, 'Color Temperature', -100, 100, skTTemp, Y);
-  BtnPick := AddButton(TS, 'Neutral Color Picker', 8, Y, 236, @PickClick, 'picker');
+  { white balance: as shot, auto, the usual presets (raw photos) or a
+    temperature and tint; a picker for something neutral }
+  with TLabel.Create(Self) do
+  begin
+    Parent := SB;
+    SetBounds(10, Y + 4, 100, 18);
+    Caption := 'White Balance';
+  end;
+  CbWB := TComboBox.Create(Self);
+  CbWB.Parent := SB;
+  CbWB.Style := csDropDownList;
+  CbWB.SetBounds(116, Y, 94, 26);
+  CbWB.OnChange := @WBChange;
+  with AddButton(SB, '', 214, Y - 1, 32, @WBPickClick, 'picker') do
+    Hint := 'White balance: click something that should be grey or white';
+  Inc(Y, 34);
+  AddSlider(SB, 'Temperature (K)', 2000, 25000, skWBTemp, Y);
+  AddSlider(SB, 'Tint (- green, + magenta)', -150, 150, skWBTint, Y);
+  AddSlider(SB, 'Fill Light', 0, 100, skTFill, Y);
+  AddSlider(SB, 'Highlights', 0, 100, skTHigh, Y);
+  AddSlider(SB, 'Shadows', 0, 100, skTShadow, Y);
+  AddSlider(SB, 'Color Temperature', -100, 100, skTTemp, Y);
+  BtnPick := AddButton(SB, 'Neutral Color Picker', 8, Y, 236, @PickClick, 'picker');
   BtnPick.Hint := 'Click something that should be grey or white';
   Inc(Y, 40);
-  AddSlider(TS, 'Brightness', -100, 100, skBright, Y);
-  AddSlider(TS, 'Contrast', -100, 100, skContrast, Y);
+  AddSlider(SB, 'Brightness', -100, 100, skBright, Y);
+  AddSlider(SB, 'Contrast', -100, 100, skContrast, Y);
 
   { Effects }
   TS := Pages.AddTabSheet;
@@ -2402,8 +2435,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s', [SRScale,
-            ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s',
+            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -3234,6 +3267,8 @@ begin
         ChkSRFaces.Checked := FaceRestoreOf(Cur.Filters, DA);
       end;
     end;
+    if (CbWB <> nil) and (Cur <> nil) then
+      LoadWB(T);
     if PnlFace <> nil then
     begin
       PnlFace.Visible := (Cur <> nil) and FaceRestoreOf(Cur.Filters, DA);
@@ -3414,6 +3449,11 @@ begin
         Sliders[K].Position) then
         Exit;
   end;
+  if K in [skWBTemp, skWBTint] then
+  begin
+    SetWB(-1, Sliders[skWBTemp].Position, Sliders[skWBTint].Position);
+    Exit;
+  end;
   if K = skFace then
   begin
     { a blend too: the faces are restored once }
@@ -3441,7 +3481,8 @@ begin
     shows what the new last step contains }
   FUpdatingUI := True;
   for Other := Low(TSliderKind) to High(TSliderKind) do
-    if (Other <> K) and not (Other in [skDenoise, skDeblur, skLens, skFace]) then
+    if (Other <> K) and not (Other in [skDenoise, skDeblur, skLens,
+      skFace, skWBTemp, skWBTint]) then
       case K of
         skTFill, skTHigh, skTShadow, skTTemp:
           if not (Other in [skTFill, skTHigh, skTShadow, skTTemp]) then
@@ -3534,11 +3575,186 @@ end;
 
 procedure TMainForm.PickClick(Sender: TObject);
 begin
+  FWBPick := False;
+  Viewer.SetMode(vmPick);
+end;
+
+{ ---------------- white balance ---------------- }
+
+const
+  { the presets (Lightroom's values); 0 As Shot, 1 Auto, Custom last }
+  WB_NAMES: array[0..8] of string = ('As Shot', 'Auto', 'Daylight', 'Cloudy', 'Shade',
+    'Tungsten', 'Fluorescent', 'Flash', 'Custom');
+  WB_K: array[2..7] of Integer = (5500, 6500, 7500, 2850, 3800, 5500);
+  WB_T: array[2..7] of Integer = (10, 10, 10, 0, 21, 0);
+
+{ the light the photo is balanced for as it comes: a raw's camera white
+  balance; anything else is taken as balanced already (6500 K, so the
+  temperature is relative to the photo's own) }
+procedure TMainForm.AsShotWB(P: TPzPhoto; out K0, T0: Single);
+var
+  k, t: cfloat;
+begin
+  if P.WBK0 <= 0 then
+  begin
+    P.WBK0 := 6500;
+    P.WBT0 := 0;
+    if P.IsRaw and (pz_raw_asshot(PAnsiChar(P.Path), @k, @t) = 0) then
+    begin
+      P.WBK0 := k;
+      P.WBT0 := t;
+    end;
+  end;
+  K0 := P.WBK0;
+  T0 := P.WBT0;
+end;
+
+{ Mode: 0 as shot (no step), 1 auto, 2..7 a preset, 8 custom; -1 custom
+  unless the values are a preset's. The step goes first among the edits
+  (after the AI steps that work on the camera's image) }
+procedure TMainForm.SetWB(Mode: Integer; K, T: Single);
+var
+  C: TPzChain;
+  i, At, m: Integer;
+  K0, T0: Single;
+begin
+  if Cur = nil then
+    Exit;
+  AsShotWB(Cur, K0, T0);
+  if Mode < 0 then
+  begin
+    Mode := 8;
+    if Cur.IsRaw then
+      for m := 2 to 7 do
+        if (Round(K) = WB_K[m]) and (Round(T) = WB_T[m]) then
+          Mode := m;
+  end;
+  Cur.Folder.EnsureIni;
+  C := ParseChain(Cur.Filters);
+  for i := High(C) downto 0 do
+    if C[i].Name = 'pzwb' then
+    begin
+      for m := i to High(C) - 1 do
+        C[m] := C[m + 1];
+      SetLength(C, Length(C) - 1);
+    end;
+  if Mode <> 0 then
+  begin
+    At := 0;
+    while (At < Length(C)) and ((C[At].Name = 'pzdenoise') or
+        (C[At].Name = 'pzdeblur')) do
+      Inc(At);
+    SetLength(C, Length(C) + 1);
+    for i := High(C) downto At + 1 do
+      C[i] := C[i - 1];
+    C[At] := MakeFilter('pzwb', [IntToStr(Mode), FmtF(K), FmtF(T), FmtF(K0), FmtF(T0)]);
+  end;
+  Cur.Filters := ChainToString(C);
+  EditsChanged(Cur);
+  LoadSlidersFromChain;
+end;
+
+{ the combobox and the sliders from the chain (inside LoadSlidersFromChain) }
+procedure TMainForm.LoadWB(var T: array of Integer);
+var
+  C: TPzChain;
+  i, Mode, k: Integer;
+  K0, T0, KK, TT: Single;
+begin
+  AsShotWB(Cur, K0, T0);
+  { the presets only mean something for a raw }
+  if Cur.IsRaw then
+    k := 9
+  else
+    k := 3;
+  if CbWB.Items.Count <> k then
+  begin
+    CbWB.Items.Clear;
+    if Cur.IsRaw then
+      for i := 0 to 8 do
+        CbWB.Items.Add(WB_NAMES[i])
+    else
+    begin
+      CbWB.Items.Add(WB_NAMES[0]);
+      CbWB.Items.Add(WB_NAMES[1]);
+      CbWB.Items.Add(WB_NAMES[8]);
+    end;
+  end;
+  Mode := 0;
+  KK := K0;
+  TT := T0;
+  C := ParseChain(Cur.Filters);
+  for i := 0 to High(C) do
+    if C[i].Name = 'pzwb' then
+    begin
+      Mode := Round(FArg(C[i], 0, 8));
+      KK := FArg(C[i], 1, K0);
+      TT := FArg(C[i], 2, T0);
+    end;
+  T[Ord(skWBTemp)] := EnsureRange(Round(KK), 2000, 25000);
+  T[Ord(skWBTint)] := EnsureRange(Round(TT), -150, 150);
+  if not Cur.IsRaw and (Mode >= 2) then
+    Mode := 2 // Custom is the third item here
+  else if Mode > 8 then
+    Mode := 8;
+  CbWB.ItemIndex := Mode;
+end;
+
+procedure TMainForm.WBChange(Sender: TObject);
+var
+  i: Integer;
+  K0, T0: Single;
+  k, t: cfloat;
+  E: TViewEntry;
+  Img: Tpz_image;
+  C: TPzChain;
+begin
+  if FUpdatingUI or (Cur = nil) then
+    Exit;
+  i := CbWB.ItemIndex;
+  if not Cur.IsRaw and (i = 2) then
+    i := 8;
+  AsShotWB(Cur, K0, T0);
+  case i of
+    0: SetWB(0, K0, T0);
+    1:
+    begin
+      { auto: grey world on the photo as shown without its white balance;
+        the result is stored, so the thumbnail and the export agree }
+      E := CacheFind(Cur, 2);
+      if E = nil then
+        E := CacheFind(Cur, 1);
+      if E = nil then
+        Exit;
+      if pz_copy(@E.Img, @Img) <> 0 then
+        Exit;
+      C := ParseChain(Cur.Filters);
+      for i := High(C) downto 0 do
+        if C[i].Name = 'pzwb' then
+          C[i].Name := 'pzwb-off';
+      RenderChain(Img, C, 0);
+      pz_wb_auto(@Img, K0, T0, @k, @t);
+      pz_free(@Img);
+      SetWB(1, k, t);
+    end;
+    2..7: SetWB(i, WB_K[i], WB_T[i]);
+    else
+      SetWB(8, Sliders[skWBTemp].Position, Sliders[skWBTint].Position);
+  end;
+end;
+
+procedure TMainForm.WBPickClick(Sender: TObject);
+begin
+  if Cur = nil then
+    Exit;
+  FWBPick := True;
   Viewer.SetMode(vmPick);
 end;
 
 procedure TMainForm.ViewerPick(Sender: TObject; NX, NY: Double);
 var
+  K0, T0: Single;
+  kk, tt: cfloat;
   U, V, A: Double;
   E: TViewEntry;
   Img: Tpz_image;
@@ -3572,9 +3788,16 @@ begin
   E := CacheFind(Cur, 1);
   if E = nil then
     Exit;
-  { sample the photo as it looks before the current tuning step }
+  { sample the photo as it looks before the current tuning step (the white
+    balance picker: as it looks without its white balance) }
   C := ParseChain(Cur.Filters);
-  if (Length(C) > 0) and (C[High(C)].Name = 'finetune2') then
+  if FWBPick then
+  begin
+    for i := High(C) downto 0 do
+      if C[i].Name = 'pzwb' then
+        C[i].Name := 'pzwb-off';
+  end
+  else if (Length(C) > 0) and (C[High(C)].Name = 'finetune2') then
     SetLength(C, Length(C) - 1);
   if pz_copy(@E.Img, @Img) <> 0 then
     Exit;
@@ -3597,6 +3820,15 @@ begin
   pz_free(@Img);
   if n = 0 then
     Exit;
+  if FWBPick then
+  begin
+    FWBPick := False;
+    AsShotWB(Cur, K0, T0);
+    pz_wb_from_neutral(LongWord((sr div n) shl 16 or (sg div n) shl 8 or (sb div n)),
+      K0, T0, @kk, @tt);
+    SetWB(-1, Round(kk), Round(tt));
+    Exit;
+  end;
   Hex := LowerCase(Format('ff%.2x%.2x%.2x', [sr div n, sg div n, sb div n]));
   C := ParseChain(Cur.Filters);
   if (Length(C) > 0) and (C[High(C)].Name = 'finetune2') and

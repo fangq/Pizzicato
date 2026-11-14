@@ -92,6 +92,12 @@ procedure pz_warm(img: Ppz_image); cdecl; external;
 procedure pz_sharpen(img: Ppz_image; amount, radius: cfloat); cdecl; external;
 procedure pz_softfocus(img: Ppz_image; amount: cfloat); cdecl; external;
 procedure pz_hdr(img: Ppz_image; amount: cfloat); cdecl; external;
+procedure pz_wb(img: Ppz_image; kelvin, tint, k0, t0: cfloat); cdecl; external;
+procedure pz_wb_from_neutral(rgb: cuint32; k0, t0: cfloat; kelvin, tint: pcfloat);
+  cdecl; external;
+procedure pz_wb_auto(img: Ppz_image; k0, t0: cfloat; kelvin, tint: pcfloat);
+  cdecl; external;
+function pz_raw_asshot(path: PAnsiChar; kelvin, tint: pcfloat): cint; cdecl; external;
 { merge 2..5 bracketed photos into an HDR DNG and/or a tone-mapped JPEG }
 function pz_hdr_merge(paths: PPAnsiChar; n: cint; out_dng, out_jpg: PAnsiChar;
   tone: cfloat; info: Ppz_merge_info): cint; cdecl; external;

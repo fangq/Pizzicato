@@ -131,7 +131,10 @@ begin
     else if N = 'pzsoft' then
       pz_softfocus(@Img, FArg(F, 0, 0.5))
     else if N = 'pzhdr' then
-      pz_hdr(@Img, FArg(F, 0, 0.5));
+      pz_hdr(@Img, FArg(F, 0, 0.5))
+    { white balance: pzwb=1,<mode>,<K>,<tint>,<as-shot K>,<as-shot tint> }
+    else if N = 'pzwb' then
+      pz_wb(@Img, FArg(F, 1, 6500), FArg(F, 2, 0), FArg(F, 3, 6500), FArg(F, 4, 0));
     { pzdenoise, pzdeblur, pzremove and pzlensblur (AI) are applied by their
       callers before the chain, pzsr (AI upscale) between its geometry and
       the rest; retouch and unknown filters are kept but not rendered }
@@ -169,7 +172,7 @@ begin
   case Name of
     'fill', 'finetune2', 'autolight', 'autocolor', 'enhance', 'sat', 'Boost', 'bw',
     'sepia', 'warm', 'unsharp2', 'tilt', 'crop64', 'pzbc', 'pzvignette',
-    'pzsoft', 'pzhdr',
+    'pzsoft', 'pzhdr', 'pzwb',
     'pzdenoise', 'pzdeblur', 'pzlensblur', 'pzsr':
       Result := True;
     else

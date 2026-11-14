@@ -46,6 +46,8 @@ type
     Filters: string;
     Redo: string;
     Rotate: Integer;
+    { the as-shot white balance (main thread): 0 = not looked up yet }
+    WBK0, WBT0: Single;
     { display cache, main thread only }
     Bmp: TBitmap;
     { a thumbnail decoded but not yet a bitmap: making one uploads it to the

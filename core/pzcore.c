@@ -3504,3 +3504,519 @@ void pz_hdr(pz_image* img, float amount) {
 
     pz_tonemap(img->px, NULL, img->w, img->h, amount, img->px);
 }
+
+/* ---------------- white balance ----------------
+ *
+ * The photo as shown is balanced for its as-shot illuminant A0 (a raw's
+ * camera multipliers; a JPEG's own balance, taken as 6500 K). Balancing for
+ * another illuminant A (a colour temperature and a tint off the Planckian
+ * locus) is a chromatic adaptation in linear light: undo A0 -> D65, apply
+ * A -> D65 (Bradford), as a 3x3 matrix in linear sRGB. Whites keep their
+ * luminance. Tint: Lightroom-like units, + is magenta (below the locus),
+ * 3000 tint = 1 Duv. */
+
+static const double WB_M_RGB2XYZ[9] = {0.4124564, 0.3575761, 0.1804375, 0.2126729, 0.7151522,
+                                       0.0721750, 0.0193339, 0.1191920, 0.9503041
+                                      };
+static const double WB_M_XYZ2RGB[9] = {3.2404542, -1.5371385, -0.4985314, -0.9692660, 1.8760108,
+                                       0.0415560, 0.0556434, -0.2040259, 1.0572252
+                                      };
+static const double WB_BRAD[9] = {0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296};
+static const double WB_BRADI[9] = {0.9869929, -0.1470543, 0.1599627, 0.4323053, 0.5183603, 0.0492912,
+                                   -0.0085287, 0.0400428, 0.9684867
+                                   };
+
+static void mat3mul(const double* a, const double* b, double* o) {
+    double t[9];
+
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            t[3 * i + j] = a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j];
+        }
+    }
+
+    memcpy(o, t, sizeof(t));
+}
+
+static void mat3vec(const double* m, const double* v, double* o) {
+    double t[3];
+
+    for (int i = 0; i < 3; i++) {
+        t[i] = m[3 * i] * v[0] + m[3 * i + 1] * v[1] + m[3 * i + 2] * v[2];
+    }
+
+    memcpy(o, t, sizeof(t));
+}
+
+/* Planckian locus xy at T (Kim et al. 2002, 1667..25000 K) */
+static void planck_xy(double T, double* x, double* y) {
+    double t = T < 1667 ? 1667 : T > 25000 ? 25000 : T, xc, yc;
+
+    if (t <= 4000) {
+        xc = -0.2661239e9 / (t * t * t) - 0.2343589e6 / (t * t) + 0.8776956e3 / t + 0.179910;
+    } else {
+        xc = -3.0258469e9 / (t * t * t) + 2.1070379e6 / (t * t) + 0.2226347e3 / t + 0.240390;
+    }
+
+    if (t <= 2222) {
+        yc = -1.1063814 * xc * xc * xc - 1.34811020 * xc * xc + 2.18555832 * xc - 0.20219683;
+    } else if (t <= 4000) {
+        yc = -0.9549476 * xc * xc * xc - 1.37418593 * xc * xc + 2.09137015 * xc - 0.16748867;
+    } else {
+        yc = 3.0817580 * xc * xc * xc - 5.87338670 * xc * xc + 3.75112997 * xc - 0.37001483;
+    }
+
+    *x = xc;
+    *y = yc;
+}
+
+static void xy_to_uv(double x, double y, double* u, double* v) {
+    double d = -2 * x + 12 * y + 3;
+    *u = 4 * x / d;
+    *v = 6 * y / d;
+}
+
+static void uv_to_xy(double u, double v, double* x, double* y) {
+    double d = 2 * u - 8 * v + 4;
+    *x = 3 * u / d;
+    *y = 2 * v / d;
+}
+
+/* the white of (T, tint) as XYZ with Y = 1 */
+static void wb_white(double T, double tint, double* xyz) {
+    double x, y, u, v, u1, v1, u2, v2, du, dv, n, duv = -tint / 3000.0;
+
+    planck_xy(T, &x, &y);
+    xy_to_uv(x, y, &u, &v);
+    /* the normal to the locus, by a finite difference in mireds */
+    planck_xy(1e6 / (1e6 / T - 2), &x, &y);
+    xy_to_uv(x, y, &u1, &v1);
+    planck_xy(1e6 / (1e6 / T + 2), &x, &y);
+    xy_to_uv(x, y, &u2, &v2);
+    du = u2 - u1;
+    dv = v2 - v1;
+    n = sqrt(du * du + dv * dv);
+
+    if (n > 0) {
+        /* left of the direction of falling temperature: above the locus (green) */
+        u += -dv / n * duv;
+        v += du / n * duv;
+    }
+
+    uv_to_xy(u, v, &x, &y);
+    xyz[0] = x / y;
+    xyz[1] = 1;
+    xyz[2] = (1 - x - y) / y;
+}
+
+/* Bradford: the XYZ matrix that takes white src to white dst */
+static void wb_cat(const double* src, const double* dst, double* m) {
+    double ls[3], ld[3], d[9] = {0};
+
+    mat3vec(WB_BRAD, src, ls);
+    mat3vec(WB_BRAD, dst, ld);
+
+    for (int i = 0; i < 3; i++) {
+        d[4 * i] = ld[i] / ls[i];
+    }
+
+    mat3mul(d, WB_BRAD, m);
+    mat3mul(WB_BRADI, m, m);
+}
+
+/* the linear-sRGB matrix that rebalances a photo shown for (k0, t0) to (k, t) */
+static void wb_matrix(float k, float t, float k0, float t0, double* m) {
+    static const double d65[3] = {0.95047, 1.0, 1.08883};
+    double a[3], a0[3], c1[9], c2[9];
+
+    wb_white(k, t, a);
+    wb_white(k0, t0, a0);
+    wb_cat(d65, a0, c1);  /* D65 -> A0: back to how the light was */
+    wb_cat(a, d65, c2);   /* A -> D65: balanced for A */
+    mat3mul(c2, c1, m);
+    mat3mul(m, WB_M_RGB2XYZ, m);
+    mat3mul(WB_M_XYZ2RGB, m, m);
+}
+
+static void wb_apply(pz_image* img, const double* m) {
+    static float lin[256];
+    static int init = 0;
+    static uint8_t enc[4096];
+    const size_t n = (size_t)img->w * img->h;
+    float mf[9];
+    ptrdiff_t i;
+    int k;
+
+    if (!init) {
+        for (k = 0; k < 256; k++) {
+            double v = k / 255.0;
+            lin[k] = (float)(v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4));
+        }
+
+        for (k = 0; k < 4096; k++) {
+            double v = k / 4095.0;
+            v = v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055;
+            enc[k] = (uint8_t)lrint(v * 255);
+        }
+
+        init = 1;
+    }
+
+    for (k = 0; k < 9; k++) {
+        mf[k] = (float)m[k];
+    }
+
+    #pragma omp parallel for schedule(static) if (PZ_PAR(n))
+
+    for (i = 0; i < (ptrdiff_t)n; i++) {
+        uint32_t p = img->px[i];
+        float r = lin[(p >> 16) & 255], g = lin[(p >> 8) & 255], b = lin[p & 255], o[3];
+        int c;
+
+        o[0] = mf[0] * r + mf[1] * g + mf[2] * b;
+        o[1] = mf[3] * r + mf[4] * g + mf[5] * b;
+        o[2] = mf[6] * r + mf[7] * g + mf[8] * b;
+
+        for (c = 0; c < 3; c++) {
+            int q = (int)(o[c] * 4095.f + 0.5f);
+            o[c] = enc[q < 0 ? 0 : q > 4095 ? 4095 : q];
+        }
+
+        img->px[i] = (p & 0xFF000000u) | ((uint32_t)o[0] << 16) | ((uint32_t)o[1] << 8) | (uint32_t)o[2];
+    }
+}
+
+void pz_wb(pz_image* img, float kelvin, float tint, float k0, float t0) {
+    double m[9];
+
+    if (!img->px || kelvin <= 0 || k0 <= 0 || (fabsf(kelvin - k0) < 1 && fabsf(tint - t0) < 0.1f)) {
+        return;
+    }
+
+    wb_matrix(kelvin, tint, k0, t0, m);
+    wb_apply(img, m);
+}
+
+/* the illuminant that makes a picked colour neutral: a search over
+ * temperature (in mireds) and tint for the least chroma after rebalancing */
+void pz_wb_from_neutral(uint32_t rgb, float k0, float t0, float* kelvin, float* tint) {
+    double r, g, b, best = 1e9, bm = 1e6 / (k0 > 0 ? k0 : 6500), bt = t0, step_m = 20, step_t = 20;
+    double v;
+    int it, i, j;
+
+    v = ((rgb >> 16) & 255) / 255.0;
+    r = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+    v = ((rgb >> 8) & 255) / 255.0;
+    g = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+    v = (rgb & 255) / 255.0;
+    b = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+
+    for (it = 0; it < 6; it++) {
+        double cm = bm, ct = bt;
+
+        for (i = -6; i <= 6; i++) {
+            for (j = -6; j <= 6; j++) {
+                double mm = cm + i * step_m, tt = ct + j * step_t, m[9], c[3] = {r, g, b}, s, e;
+
+                if (mm < 1e6 / 25000 || mm > 1e6 / 1700 || tt < -150 || tt > 150) {
+                    continue;
+                }
+
+                wb_matrix((float)(1e6 / mm), (float)tt, k0, t0, m);
+                mat3vec(m, c, c);
+                s = c[0] + c[1] + c[2];
+
+                if (s <= 0) {
+                    continue;
+                }
+
+                e = (c[0] / s - 1 / 3.0) * (c[0] / s - 1 / 3.0) + (c[1] / s - 1 / 3.0) * (c[1] / s - 1 / 3.0) +
+                    (c[2] / s - 1 / 3.0) * (c[2] / s - 1 / 3.0);
+
+                if (e < best) {
+                    best = e;
+                    bm = mm;
+                    bt = tt;
+                }
+            }
+        }
+
+        step_m /= 3;
+        step_t /= 3;
+    }
+
+    *kelvin = (float)(1e6 / bm);
+    *tint = (float)bt;
+}
+
+/* auto: grey world over the well-exposed, not too colourful pixels, as an
+ * illuminant (so the sliders show what it did) */
+void pz_wb_auto(const pz_image* img, float k0, float t0, float* kelvin, float* tint) {
+    const size_t n = (size_t)img->w * img->h;
+    double s[3] = {0, 0, 0};
+    size_t i, step = n / 200000 + 1, cnt = 0;
+    uint32_t avg;
+
+    *kelvin = k0;
+    *tint = t0;
+
+    if (!img->px) {
+        return;
+    }
+
+    for (i = 0; i < n; i += step) {
+        uint32_t p = img->px[i];
+        int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+        int mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+
+        if (mx > 245 || mx < 20 || mx - mn > 0.6 * mx) {
+            continue;
+        }
+
+        s[0] += r;
+        s[1] += g;
+        s[2] += b;
+        cnt++;
+    }
+
+    if (cnt < 100) {
+        return;
+    }
+
+    avg = ((uint32_t)lrint(s[0] / cnt) << 16) | ((uint32_t)lrint(s[1] / cnt) << 8) | (uint32_t)lrint(s[2] / cnt);
+    pz_wb_from_neutral(avg, k0, t0, kelvin, tint);
+}
+
+/* a chromaticity as a temperature (the nearest point of the Planckian locus,
+ * in mireds) and a tint (the one whose white lands nearest) */
+static void xy_to_temp(double x, double y, float* kelvin, float* tint) {
+    double u, v, best = 1e9, bm = 150, t, w[3], wx, wy, pu, pv, tt, b2 = 1e9, bt = 0;
+    int it, k;
+
+    xy_to_uv(x, y, &u, &v);
+
+    for (it = 0; it < 4; it++) {
+        double c0 = bm, step = it == 0 ? 10 : it == 1 ? 2 : it == 2 ? 0.4 : 0.08;
+
+        for (k = -30; k <= 30; k++) {
+            double mm = c0 + k * step, px, py, d;
+
+            if (mm < 1e6 / 25000 || mm > 1e6 / 1700) {
+                continue;
+            }
+
+            planck_xy(1e6 / mm, &px, &py);
+            xy_to_uv(px, py, &pu, &pv);
+            d = (pu - u) * (pu - u) + (pv - v) * (pv - v);
+
+            if (d < best) {
+                best = d;
+                bm = mm;
+            }
+        }
+    }
+
+    t = 1e6 / bm;
+
+    for (tt = -150; tt <= 150; tt += 0.5) {
+        wb_white(t, tt, w);
+        wx = w[0] / (w[0] + w[1] + w[2]);
+        wy = w[1] / (w[0] + w[1] + w[2]);
+        xy_to_uv(wx, wy, &pu, &pv);
+
+        if ((pu - u) * (pu - u) + (pv - v) * (pv - v) < b2) {
+            b2 = (pu - u) * (pu - u) + (pv - v) * (pv - v);
+            bt = tt;
+        }
+    }
+
+    *kelvin = (float)t;
+    *tint = (float)bt;
+}
+
+/* EXIF LightSource codes of DNG calibration illuminants, as temperatures */
+static double dng_illum_k(int code) {
+    switch (code) {
+        case 17:
+        case 3:
+            return 2856;  /* standard A, tungsten */
+
+        case 18:
+            return 4874;          /* B */
+
+        case 19:
+            return 6774;          /* C */
+
+        case 20:
+            return 5503;          /* D55 */
+
+        case 21:
+        case 1:
+        case 4:
+        case 9:
+            return 6504; /* D65, daylight, flash, fine weather */
+
+        case 22:
+            return 7504;          /* D75 */
+
+        case 23:
+            return 5003;          /* D50 */
+
+        case 24:
+            return 3200;          /* studio tungsten */
+
+        case 2:
+        case 14:
+            return 4230;  /* fluorescent, cool white */
+
+        case 12:
+            return 6430;          /* daylight fluorescent */
+
+        case 13:
+            return 5000;          /* day white fluorescent */
+
+        case 15:
+            return 3450;          /* white fluorescent */
+
+        case 10:
+            return 6000;          /* cloudy */
+
+        case 11:
+            return 7500;          /* shade */
+
+        default:
+            return 0;
+    }
+}
+
+static int inv3(const double* m, double* o) {
+    double d = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) +
+               m[2] * (m[3] * m[7] - m[4] * m[6]);
+
+    if (fabs(d) < 1e-12) {
+        return -1;
+    }
+
+    o[0] = (m[4] * m[8] - m[5] * m[7]) / d;
+    o[1] = (m[2] * m[7] - m[1] * m[8]) / d;
+    o[2] = (m[1] * m[5] - m[2] * m[4]) / d;
+    o[3] = (m[5] * m[6] - m[3] * m[8]) / d;
+    o[4] = (m[0] * m[8] - m[2] * m[6]) / d;
+    o[5] = (m[2] * m[3] - m[0] * m[5]) / d;
+    o[6] = (m[3] * m[7] - m[4] * m[6]) / d;
+    o[7] = (m[1] * m[6] - m[0] * m[7]) / d;
+    o[8] = (m[0] * m[4] - m[1] * m[3]) / d;
+    return 0;
+}
+
+/* a raw's as-shot illuminant as a temperature and tint. A DNG: its
+ * AsShotNeutral through its colour matrices, interpolated by inverse
+ * temperature between their calibration illuminants until the temperature
+ * settles (the DNG specification's way). Others: the camera's white
+ * balance (cam_mul) against its daylight one (pre_mul), through LibRaw's
+ * colour matrix. Returns -1 when the file says nothing usable. */
+int pz_raw_asshot(const char* path, float* kelvin, float* tint) {
+    libraw_data_t* lr = libraw_init(0);
+    int rc = -1, c, k;
+
+    if (!lr) {
+        return -1;
+    }
+
+    if (libraw_open_file(lr, path) != LIBRAW_SUCCESS) {
+        libraw_close(lr);
+        return -1;
+    }
+
+    {
+        const float* an = lr->color.dng_levels.asshotneutral;
+        double t1 = dng_illum_k(lr->color.dng_color[0].illuminant);
+        double t2 = dng_illum_k(lr->color.dng_color[1].illuminant);
+        double m1[9], m2[9], n1 = 0, n2 = 0;
+
+        for (c = 0; c < 3; c++) {
+            for (k = 0; k < 3; k++) {
+                m1[3 * c + k] = lr->color.dng_color[0].colormatrix[c][k];
+                m2[3 * c + k] = lr->color.dng_color[1].colormatrix[c][k];
+                n1 += fabs(m1[3 * c + k]);
+                n2 += fabs(m2[3 * c + k]);
+            }
+        }
+
+        if (an[0] > 0 && an[1] > 0 && an[2] > 0 && n1 > 0) {
+            double T = 5000, xyz[3], mi[9], m[9], nv[3] = {an[0], an[1], an[2]}, x = 0.33, y = 0.33;
+            int it;
+
+            if (n2 <= 0 || t2 <= 0 || t1 <= 0) { /* one matrix */
+                memcpy(m2, m1, sizeof(m1));
+                t1 = t2 = 5000;
+            }
+
+            for (it = 0; it < 20; it++) {
+                double w;
+                float kk, tt;
+
+                if (t1 == t2) {
+                    w = 1;
+                } else {
+                    w = (1 / T - 1 / t2) / (1 / t1 - 1 / t2);
+                    w = w < 0 ? 0 : w > 1 ? 1 : w;
+                }
+
+                for (c = 0; c < 9; c++) {
+                    m[c] = w * m1[c] + (1 - w) * m2[c];
+                }
+
+                if (inv3(m, mi) != 0) {
+                    break;
+                }
+
+                mat3vec(mi, nv, xyz);
+
+                if (xyz[0] + xyz[1] + xyz[2] <= 0) {
+                    break;
+                }
+
+                x = xyz[0] / (xyz[0] + xyz[1] + xyz[2]);
+                y = xyz[1] / (xyz[0] + xyz[1] + xyz[2]);
+                xy_to_temp(x, y, &kk, &tt);
+
+                if (fabs(kk - T) < 1) {
+                    T = kk;
+                    break;
+                }
+
+                T = kk;
+            }
+
+            xy_to_temp(x, y, kelvin, tint);
+            rc = 0;
+        }
+    }
+
+    if (rc != 0 && lr->color.cam_mul[0] > 0 && lr->color.cam_mul[1] > 0 && lr->color.cam_mul[2] > 0 &&
+            lr->color.pre_mul[0] > 0 && lr->color.pre_mul[1] > 0 && lr->color.pre_mul[2] > 0) {
+        double cam[3], rgb[3] = {0, 0, 0}, xyz[3];
+
+        /* a neutral under the shot's light, in camera RGB balanced for daylight */
+        for (c = 0; c < 3; c++) {
+            cam[c] = lr->color.pre_mul[c] / lr->color.cam_mul[c];
+        }
+
+        for (c = 0; c < 3; c++) {
+            for (k = 0; k < 3; k++) {
+                rgb[c] += lr->color.rgb_cam[c][k] * cam[k];
+            }
+        }
+
+        mat3vec(WB_M_RGB2XYZ, rgb, xyz);
+
+        if (xyz[0] + xyz[1] + xyz[2] > 0) {
+            xy_to_temp(xyz[0] / (xyz[0] + xyz[1] + xyz[2]), xyz[1] / (xyz[0] + xyz[1] + xyz[2]), kelvin, tint);
+            rc = 0;
+        }
+    }
+
+    libraw_close(lr);
+    return rc;
+}
