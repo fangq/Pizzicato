@@ -22,6 +22,7 @@
 
 #include <libraw/libraw.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1177,4 +1178,198 @@ done:
     free(R);
     pz_free(&tm);
     return rc;
+}
+
+/* ---- highlight recovery ----
+ *
+ * A raw decoded with headroom: 2 stops darker (LibRaw's exposure shift
+ * before the white balance, so no channel clips on the way) with LibRaw's
+ * highlight blend for the pixels the sensor itself clipped, kept linear at
+ * 16 bits (65535 = 4x white). The exposure that matches LibRaw's usual
+ * render (its auto-brightness: the top 1% at white) is found once; then
+ * mapping to the photo is cheap: up to a knee the tones are as usual, above
+ * it they roll off (tanh, slope 1 at the knee) instead of clipping, so what
+ * was white comes back with its detail. amount 0..1 lowers the knee from
+ * white to 0.55. */
+
+int pz_raw_linear(const char* path, int half, pz_lin16* out) {
+    libraw_data_t* lr = libraw_init(0);
+    int rc = -1, err = 0;
+
+    memset(out, 0, sizeof(*out));
+
+    if (!lr) {
+        return -1;
+    }
+
+    lr->params.output_bps = 16;
+    lr->params.gamm[0] = 1.0;
+    lr->params.gamm[1] = 1.0;
+    lr->params.no_auto_bright = 1;
+    lr->params.use_camera_wb = 1;
+    lr->params.output_color = 0;   /* camera RGB: the clipping is per sensor channel */
+    lr->params.highlight = 0;
+    lr->params.half_size = half ? 1 : 0;
+    lr->params.user_qual = half ? 0 : 3;
+    lr->params.exp_correc = 1;
+    lr->params.exp_shift = 0.25f;  /* 2 stops of headroom */
+    lr->params.exp_preser = 0;
+
+    if (libraw_open_file(lr, path) == LIBRAW_SUCCESS && libraw_unpack(lr) == LIBRAW_SUCCESS &&
+            libraw_dcraw_process(lr) == LIBRAW_SUCCESS) {
+        libraw_processed_image_t* pi = libraw_dcraw_make_mem_image(lr, &err);
+
+        if (pi && pi->colors == 3 && pi->bits == 16) {
+            const ptrdiff_t n = (ptrdiff_t)pi->width * pi->height;
+            const uint16_t* src = (const uint16_t*)pi->data;
+            float M[3] = {0, 0, 0}, sat[3], cm[9];
+            ptrdiff_t i;
+            int c, k;
+
+            out->px = (uint16_t*)malloc((size_t)n * 3 * sizeof(uint16_t));
+
+            for (c = 0; c < 3; c++) {
+                for (k = 0; k < 3; k++) {
+                    cm[3 * c + k] = lr->color.rgb_cam[c][k];
+                }
+            }
+
+            /* each channel's clip level: its top value, if enough pixels
+             * sit there (else it never clipped) */
+            for (i = 0; i < n; i++) {
+                for (c = 0; c < 3; c++) {
+                    M[c] = src[3 * i + c] > M[c] ? src[3 * i + c] : M[c];
+                }
+            }
+
+            for (c = 0; c < 3; c++) {
+                ptrdiff_t at = 0;
+
+                for (i = 0; i < n; i += 3) {
+                    at += src[3 * i + c] >= 0.995f * M[c];
+                }
+
+                sat[c] = at * 3 > n / 20000 + 2 ? M[c] : 1e9f;
+            }
+
+            if (out->px) {
+                int hist[1024] = {0};
+                size_t cnt = 0, m = 0;
+
+                #pragma omp parallel for schedule(static)
+
+                for (i = 0; i < n; i++) {
+                    float v[3], o[3], mr = 0, top = 0, t;
+                    int cc;
+
+                    for (cc = 0; cc < 3; cc++) {
+                        v[cc] = src[3 * i + cc];
+                        mr = v[cc] / sat[cc] > mr ? v[cc] / sat[cc] : mr;
+                        top = v[cc] > top ? v[cc] : top;
+                    }
+
+                    /* a channel near its clip: the colour is unknown there;
+                     * towards a neutral at the brightest channel */
+                    t = (mr - 0.9f) / 0.1f;
+
+                    if (t > 0) {
+                        t = t > 1 ? 1 : t;
+                        t = t * t * (3 - 2 * t);
+
+                        for (cc = 0; cc < 3; cc++) {
+                            v[cc] += (top - v[cc]) * t;
+                        }
+                    }
+
+                    for (cc = 0; cc < 3; cc++) {
+                        o[cc] = cm[3 * cc] * v[0] + cm[3 * cc + 1] * v[1] + cm[3 * cc + 2] * v[2];
+                        out->px[3 * i + cc] = (uint16_t)(o[cc] <= 0 ? 0 : o[cc] >= 65535 ? 65535 : lrintf(o[cc]));
+                    }
+                }
+
+                out->w = pi->width;
+                out->h = pi->height;
+
+                /* LibRaw's auto-brightness, on the brightest channel: the
+                 * top 1% at white */
+                for (i = 0; i < n; i += 5, m++) {
+                    const uint16_t* p = out->px + 3 * i;
+                    int vv = p[0] > p[1] ? (p[0] > p[2] ? p[0] : p[2]) : (p[1] > p[2] ? p[1] : p[2]);
+                    hist[vv >> 6]++;
+                }
+
+                for (k = 1023; k > 0 && cnt * 100 < m; k--) {
+                    cnt += hist[k];
+                }
+
+                /* value k*64 (16384 = white at the -2 EV decode) becomes
+                 * white; LibRaw's auto-brightness only ever brightens */
+                out->gain = 16384.f / (float)(k * 64 + 32);
+                out->gain = out->gain < 1 ? 1 : out->gain > 64 ? 64 : out->gain;
+                rc = 0;
+            }
+        }
+
+        if (pi) {
+            libraw_dcraw_clear_mem(pi);
+        }
+    }
+
+    libraw_close(lr);
+    return rc;
+}
+
+void pz_lin16_free(pz_lin16* l) {
+    free(l->px);
+    l->px = NULL;
+    l->w = l->h = 0;
+}
+
+int pz_hlr_map(const pz_lin16* l, float amount, pz_image* out) {
+    static uint8_t enc[8192];
+    static int init = 0;
+    const ptrdiff_t n = (ptrdiff_t)l->w * l->h;
+    const float knee = 1.f - 0.45f * (amount < 0 ? 0 : amount > 1 ? 1 : amount);
+    const float g = l->gain / 16384.f; /* 16384 = white at the -2 EV decode */
+    ptrdiff_t i;
+    int k;
+
+    if (!l->px || pz_alloc(out, l->w, l->h) != 0) {
+        return -1;
+    }
+
+    if (!init) {
+        /* LibRaw's usual output curve (BT.709: 0.45 power, 4.5 toe) */
+        for (k = 0; k < 8192; k++) {
+            double v = k / 8191.0;
+            v = v < 0.018 ? 4.5 * v : 1.099 * pow(v, 0.45) - 0.099;
+            enc[k] = (uint8_t)lrint(v * 255);
+        }
+
+        init = 1;
+    }
+
+    #pragma omp parallel for schedule(static)
+
+    for (i = 0; i < n; i++) {
+        const uint16_t* p = l->px + 3 * i;
+        uint32_t o = 0xFF000000u;
+        int c;
+
+        for (c = 0; c < 3; c++) {
+            float v = p[c] * g;
+            int q;
+
+            if (v > knee) {
+                v = knee < 1 ? knee + (1 - knee) * tanhf((v - knee) / (1 - knee)) : 1;
+            }
+
+            q = (int)(v * 8191.f + 0.5f);
+            o |= (uint32_t)enc[q < 0 ? 0 : q > 8191 ? 8191 : q] << (16 - 8 * c);
+        }
+
+        out->px[i] = o;
+    }
+
+    return 0;
 }

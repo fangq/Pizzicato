@@ -130,7 +130,7 @@ const
   Names: array[TSliderKind] of string = ('Basic fill light', 'Straighten', 'Tuning fill', 'Highlights',
     'Shadows', 'Color temperature', 'Brightness', 'Contrast', 'Sharpen', 'Saturation', 'Boost',
     'Soft focus', 'Vignette', 'HDR', 'AI denoise', 'AI deblur',
-    'AI lens blur', 'AI face restore', 'WB temperature', 'WB tint', 'Vibrance', 'Clarity', 'Dehaze');
+    'AI lens blur', 'AI face restore', 'WB temperature', 'WB tint', 'Vibrance', 'Clarity', 'Dehaze', 'Highlight recovery');
 var
   OrigF, OrigR: string;
   K: TSliderKind;

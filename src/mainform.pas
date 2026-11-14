@@ -27,7 +27,7 @@ type
   TSliderKind = (skFill, skTilt, skTFill, skTHigh, skTShadow, skTTemp,
     skBright, skContrast,
     skSharpen, skSat, skBoost, skSoft, skVignette, skHDR, skDenoise,
-    skDeblur, skLens, skFace, skWBTemp, skWBTint, skVib, skClar, skHaze);
+    skDeblur, skLens, skFace, skWBTemp, skWBTint, skVib, skClar, skHaze, skHLR);
 
   { TMainForm }
 
@@ -159,6 +159,13 @@ type
     ChkLens: TCheckBox;
     LblLensName: TLabel;
     Curve: TPzCurveEdit;
+    { highlight recovery: the raw decoded with headroom, for one photo (at
+      half size for the fitted view, full size for 1:1); the entry made from
+      it for the current render }
+    FHlrLin: Tpz_lin16;
+    FHlrKey: string;
+    FHlrTmp: TViewEntry;
+    FKeyExtra: string;  // added to the AI keys (the image they start from)
     FSam: TPzSam;
     FRmPts: array of Single;
     FRmLab: array of Integer;
@@ -195,6 +202,8 @@ type
     procedure LensCorrClick(Sender: TObject);
     procedure CurveChange(Sender: TObject);
     procedure CurveResetClick(Sender: TObject);
+    function HlrEntry(A: TViewEntry; Amount: Double): TViewEntry;
+    procedure SetHLR(Amount: Double);
     procedure LoadLens;
     procedure SetDeblur(AOn: Boolean; Amount: Double);
     procedure UpdateStarButton;
@@ -1104,6 +1113,10 @@ begin
   AddSlider(SB, 'Fill Light', 0, 100, skTFill, Y);
   AddSlider(SB, 'Highlights', 0, 100, skTHigh, Y);
   AddSlider(SB, 'Shadows', 0, 100, skTShadow, Y);
+  AddSlider(SB, 'Highlight Recovery (raw)', 0, 100, skHLR, Y);
+  Sliders[skHLR].Hint := 'Bring back what was blown out, from the raw''s headroom ' +
+    '(raw photos only)';
+  Sliders[skHLR].ShowHint := True;
   AddSlider(SB, 'Color Temperature', -100, 100, skTTemp, Y);
   BtnPick := AddButton(SB, 'Neutral Color Picker', 8, Y, 236, @PickClick, 'picker');
   BtnPick.Hint := 'Click something that should be grey or white';
@@ -2375,6 +2388,19 @@ begin
       RequestFull(Cur, True);
     end;
   end;
+  { highlight recovery: the photo from the raw decoded with headroom, as the
+    image everything else starts from }
+  FreeAndNil(FHlrTmp);
+  FKeyExtra := '';
+  if Cur.IsRaw and (A.Level >= 2) and HLROf(Cur.Filters, DAmt) then
+  begin
+    FHlrTmp := HlrEntry(A, DAmt);
+    if FHlrTmp <> nil then
+    begin
+      A := FHlrTmp;
+      FKeyExtra := '|hlr' + FmtF(DAmt);
+    end;
+  end;
   if pz_copy(@A.Img, @Img) <> 0 then
     Exit;
   { the chain's AI steps, in order: denoise, deblur, removals. Each one's
@@ -2487,8 +2513,8 @@ begin
         PZ_SR_PREVIEW_MP * 1e6)) then
       begin
         if SRDone then
-          GKey := GKey + Format('|s%d%s', [SRScale,
-            ExtractFileName(PzAIModelFile(SRK))]);
+          GKey := GKey + Format('|s%d%s',
+            [SRScale, ExtractFileName(PzAIModelFile(SRK))]);
         DJob := AIGet(akFaceRestore, AIKey(Cur, akFaceRestore, A.Img.w, A.Img.h) +
           GKey + Format('|%dx%d', [Img.w, Img.h]), Img);
         if DJob <> nil then
@@ -2605,7 +2631,7 @@ function TMainForm.AIKey(P: TPzPhoto; K: TPzAIKind; W, H: Integer): string;
 begin
   { v2: tiles that blow up are redone (older cached results may have them) }
   Result := Format('%s|%d|%d|%s|%dx%d|%d|v2', [P.Path, P.MTime, P.Size,
-    ExtractFileName(PzAIModelFile(K)), W, H, RawFlags]);
+    ExtractFileName(PzAIModelFile(K)), W, H, RawFlags]) + FKeyExtra;
 end;
 
 { an AI result from the cache; else nil, and it is queued on the GPU worker
@@ -3329,6 +3355,12 @@ begin
       LoadWB(T);
     if (ChkLens <> nil) and (Cur <> nil) then
       LoadLens;
+    if Cur <> nil then
+    begin
+      Sliders[skHLR].Enabled := Cur.IsRaw;
+      if HLROf(Cur.Filters, DA) then
+        T[skHLR] := Round(DA * 100);
+    end;
     if (Curve <> nil) and (Cur <> nil) then
     begin
       Curve.Reset;
@@ -3518,6 +3550,11 @@ begin
         Sliders[K].Position) then
         Exit;
   end;
+  if K = skHLR then
+  begin
+    SetHLR(Sliders[skHLR].Position / 100);
+    Exit;
+  end;
   if K in [skWBTemp, skWBTint] then
   begin
     SetWB(-1, Sliders[skWBTemp].Position, Sliders[skWBTint].Position);
@@ -3551,7 +3588,7 @@ begin
   FUpdatingUI := True;
   for Other := Low(TSliderKind) to High(TSliderKind) do
     if (Other <> K) and not (Other in [skDenoise, skDeblur, skLens,
-      skFace, skWBTemp, skWBTint]) then
+      skFace, skWBTemp, skWBTint, skHLR]) then
       case K of
         skTFill, skTHigh, skTShadow, skTTemp:
           if not (Other in [skTFill, skTHigh, skTShadow, skTTemp]) then
@@ -3812,6 +3849,88 @@ begin
     else
       SetWB(8, Sliders[skWBTemp].Position, Sliders[skWBTint].Position);
   end;
+end;
+
+{ ---------------- highlight recovery ---------------- }
+
+{ A's image made again from the raw with its highlights recovered: the
+  decode (0.3 s at half size, ~2 s full) is kept for the photo, the mapping
+  is a few ms }
+function TMainForm.HlrEntry(A: TViewEntry; Amount: Double): TViewEntry;
+var
+  Key: string;
+  Full: Integer;
+  M, T: Tpz_image;
+begin
+  Result := nil;
+  Full := Ord(A.Level >= 3);
+  Key := Format('%s|%d|%d', [Cur.Path, Cur.MTime, Full]);
+  if Key <> FHlrKey then
+  begin
+    pz_lin16_free(@FHlrLin);
+    FHlrKey := '';
+    Status.SimpleText := 'Recovering highlights from the raw …';
+    Application.ProcessMessages;
+    if pz_raw_linear(PAnsiChar(Cur.Path), 1 - Full, @FHlrLin) <> 0 then
+    begin
+      Status.SimpleText := 'Highlight recovery: cannot read the raw';
+      Exit;
+    end;
+    FHlrKey := Key;
+    Status.SimpleText := '';
+  end;
+  PzInit(M);
+  if pz_hlr_map(@FHlrLin, Amount, @M) <> 0 then
+    Exit;
+  Result := TViewEntry.Create;
+  Result.Photo := Cur;
+  Result.Level := A.Level;
+  if (M.w = A.Img.w) and (M.h = A.Img.h) then
+    Result.Img := M
+  else
+  begin
+    PzInit(T);
+    pz_resize(@M, A.Img.w, A.Img.h, @T);
+    pz_free(@M);
+    Result.Img := T;
+  end;
+  { the photo as it is shown (the camera's preview, or LibRaw's usual
+    render) keeps its look: the recovered render is matched to it, from the
+    same raw rendered without the recovery }
+  PzInit(M);
+  if pz_hlr_map(@FHlrLin, 0, @M) = 0 then
+  begin
+    pz_match_tones(@M, @A.Img, @Result.Img);
+    pz_free(@M);
+  end;
+end;
+
+{ the step goes first: it is how the raw is read }
+procedure TMainForm.SetHLR(Amount: Double);
+var
+  C: TPzChain;
+  i, k: Integer;
+begin
+  if Cur = nil then
+    Exit;
+  Cur.Folder.EnsureIni;
+  C := ParseChain(Cur.Filters);
+  for i := High(C) downto 0 do
+    if C[i].Name = 'pzhlr' then
+    begin
+      for k := i to High(C) - 1 do
+        C[k] := C[k + 1];
+      SetLength(C, Length(C) - 1);
+    end;
+  if Amount > 0 then
+  begin
+    SetLength(C, Length(C) + 1);
+    for i := High(C) downto 1 do
+      C[i] := C[i - 1];
+    C[0] := MakeFilter('pzhlr', [FmtF(Amount)]);
+  end;
+  Cur.Filters := ChainToString(C);
+  EditsChanged(Cur);
 end;
 
 { ---------------- tone curve ---------------- }
@@ -4176,12 +4295,20 @@ var
   M: Tpz_meta;
   S, NF: Integer;
   FS: Double;
+  L: Tpz_lin16;
 begin
   Result := False;
   W := 0;
   H := 0;
   PzInit(Img);
-  if pz_load(PAnsiChar(Path), 0, 0, Flags, @Img, @M) < 0 then
+  { highlight recovery: the raw read with headroom }
+  if HLROf(Edits, FS) and (pz_format_of(PAnsiChar(Path)) = PZ_FMT_RAW) and
+    (pz_raw_linear(PAnsiChar(Path), 0, @L) = 0) then
+  begin
+    pz_hlr_map(@L, FS, @Img);
+    pz_lin16_free(@L);
+  end
+  else if pz_load(PAnsiChar(Path), 0, 0, Flags, @Img, @M) < 0 then
     Exit;
   try
     PzAIApplyChain(Img, Edits, Path, nil);

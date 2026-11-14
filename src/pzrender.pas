@@ -30,6 +30,8 @@ function IsKnownFilter(const Name: string): Boolean;
 { names inside a chain step (which must not hold ',' or ';'): as hex }
 function HexStr(const S: string): string;
 function UnHexStr(const S: string): string;
+{ the chain's highlight recovery (pzhlr=1,<amount>;, raws, at decode time) }
+function HLROf(const Filters: string; out Amount: Double): Boolean;
 { a tone curve's points "x:y/x:y/..." (0..255), sorted by x; False if fewer
   than two }
 function ParseCurve(const S: string; out XS, YS: array of Single;
@@ -43,6 +45,24 @@ uses
 function ParseHex32(const S: string): LongWord;
 begin
   Result := StrToIntDef('$' + S, 0);
+end;
+
+function HLROf(const Filters: string; out Amount: Double): Boolean;
+var
+  C: TPzChain;
+  i: Integer;
+begin
+  Amount := 0;
+  Result := False;
+  if Pos('pzhlr', Filters) = 0 then
+    Exit;
+  C := ParseChain(Filters);
+  for i := 0 to High(C) do
+    if C[i].Name = 'pzhlr' then
+    begin
+      Amount := FArg(C[i], 0, 0.5);
+      Exit(Amount > 0);
+    end;
 end;
 
 function HexStr(const S: string): string;
@@ -274,7 +294,7 @@ begin
   case Name of
     'fill', 'finetune2', 'autolight', 'autocolor', 'enhance', 'sat', 'Boost', 'bw',
     'sepia', 'warm', 'unsharp2', 'tilt', 'crop64', 'pzbc', 'pzvignette',
-    'pzsoft', 'pzhdr', 'pzwb', 'pzlens', 'pzpres', 'pzcurve',
+    'pzsoft', 'pzhdr', 'pzwb', 'pzlens', 'pzpres', 'pzcurve', 'pzhlr',
     'pzdenoise', 'pzdeblur', 'pzlensblur', 'pzsr':
       Result := True;
     else

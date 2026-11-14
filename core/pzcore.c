@@ -4469,3 +4469,76 @@ void pz_curve(pz_image* img, const float* xs, const float* ys, int n) {
         pz_apply_lut(img, &l);
     }
 }
+
+/* match the tones and colours of src to those of ref (the same scene, any
+ * size or crop): per channel, histogram matching gives a table from src's
+ * values to ref's; above src's 95th percentile the table goes on straight
+ * to white instead of following ref, so highlights src keeps that ref has
+ * clipped stay. The tables are applied to dst. */
+void pz_match_tones(const pz_image* src, const pz_image* ref, pz_image* dst) {
+    double hs[3][256] = {{0}}, hr[3][256] = {{0}};
+    size_t ns = (size_t)src->w * src->h, nr = (size_t)ref->w * ref->h, i;
+    pz_lut l;
+    int c, v, u;
+
+    if (!src->px || !ref->px || !dst->px || ns == 0 || nr == 0) {
+        return;
+    }
+
+    for (i = 0; i < ns; i++) {
+        uint32_t p = src->px[i];
+        hs[0][(p >> 16) & 255]++;
+        hs[1][(p >> 8) & 255]++;
+        hs[2][p & 255]++;
+    }
+
+    for (i = 0; i < nr; i++) {
+        uint32_t p = ref->px[i];
+        hr[0][(p >> 16) & 255]++;
+        hr[1][(p >> 8) & 255]++;
+        hr[2][p & 255]++;
+    }
+
+    for (c = 0; c < 3; c++) {
+        uint8_t t[256];
+        int p95 = 255;
+        double a = 0;
+
+        for (v = 1; v < 256; v++) {
+            hs[c][v] += hs[c][v - 1];
+            hr[c][v] += hr[c][v - 1];
+        }
+
+        for (v = 0; v < 256; v++) {
+            hs[c][v] /= (double)ns;
+            hr[c][v] /= (double)nr;
+        }
+
+        for (v = 0, u = 0; v < 256; v++) {
+            while (u < 255 && hr[c][u] < hs[c][v]) {
+                u++;
+            }
+
+            t[v] = (uint8_t)u;
+        }
+
+        for (v = 0; v < 256; v++) {
+            if (hs[c][v] >= 0.95) {
+                p95 = v;
+                break;
+            }
+        }
+
+        for (v = p95 + 1; v < 256; v++) {
+            a = t[p95] + (double)(v - p95) * (255 - t[p95]) / (255 - p95 > 0 ? 255 - p95 : 1);
+            t[v] = (uint8_t)(a > 255 ? 255 : a);
+        }
+
+        /* BGRA lut order: 0 = blue */
+        for (v = 0; v < 256; v++) {
+            l.lut[2 - c][v] = t[v];
+        }
+    }
+
+    pz_apply_lut(dst, &l);
+}

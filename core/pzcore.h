@@ -109,6 +109,22 @@ void pz_wb_from_neutral(uint32_t rgb, float k0, float t0, float* kelvin, float* 
 void pz_wb_auto(const pz_image* img, float k0, float t0, float* kelvin, float* tint);
 /* a raw's as-shot illuminant from its camera white balance; -1 if unknown */
 int  pz_raw_asshot(const char* path, float* kelvin, float* tint);
+/* match src's tones and colours to ref's (histograms, per channel; above
+ * src's 95th percentile straight on to white) and apply that to dst */
+void pz_match_tones(const pz_image* src, const pz_image* ref, pz_image* dst);
+
+/* ---- highlight recovery (pzmerge.c) ---- */
+typedef struct {
+    int32_t w, h;
+    uint16_t* px;   /* linear RGB, 65535 = 4x white, upright */
+    float gain;     /* the exposure that matches LibRaw's usual render */
+} pz_lin16;
+/* a raw decoded with 2 stops of headroom (half: at half size) */
+int  pz_raw_linear(const char* path, int half, pz_lin16* out);
+void pz_lin16_free(pz_lin16* l);
+/* the photo from it, highlights rolled off instead of clipped; amount 0..1 */
+int  pz_hlr_map(const pz_lin16* l, float amount, pz_image* out);
+
 /* ---- lens corrections from the lensfun database (pzlens.c) ---- */
 #define PZ_LENS_DISTORTION 1
 #define PZ_LENS_TCA        2

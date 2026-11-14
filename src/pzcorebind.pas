@@ -31,6 +31,14 @@ type
 
   Tpz_hist = array[0..3, 0..255] of cuint32;
 
+  { pzmerge.c's pz_lin16: a raw decoded with headroom }
+  Tpz_lin16 = record
+    w, h: cint32;
+    px: PWord;
+    gain: cfloat;
+  end;
+  Ppz_lin16 = ^Tpz_lin16;
+
 const
   PZ_MERGE_MAX = 5;
 
@@ -93,6 +101,12 @@ procedure pz_sharpen(img: Ppz_image; amount, radius: cfloat); cdecl; external;
 procedure pz_softfocus(img: Ppz_image; amount: cfloat); cdecl; external;
 procedure pz_hdr(img: Ppz_image; amount: cfloat); cdecl; external;
 procedure pz_presence(img: Ppz_image; vib, clar, haze: cfloat); cdecl; external;
+function pz_raw_linear(path: PAnsiChar; half: cint; out_: Ppz_lin16): cint;
+  cdecl; external;
+procedure pz_lin16_free(l: Ppz_lin16); cdecl; external;
+function pz_hlr_map(l: Ppz_lin16; amount: cfloat; out_: Ppz_image): cint;
+  cdecl; external;
+procedure pz_match_tones(src, ref, dst: Ppz_image); cdecl; external;
 procedure pz_curve_lut(xs, ys: pcfloat; n: cint; lut: PByte); cdecl; external;
 procedure pz_curve(img: Ppz_image; xs, ys: pcfloat; n: cint); cdecl; external;
 procedure pz_wb(img: Ppz_image; kelvin, tint, k0, t0: cfloat); cdecl; external;
