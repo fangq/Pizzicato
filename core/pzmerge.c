@@ -33,6 +33,7 @@ typedef struct {
     float* rgb;   /* linear, 3 per pixel, 1 = clipped */
     pz_meta meta;
     double ev;    /* exposure relative to the reference (1 = same) */
+    double evc[3];  /* the same per channel */
     int dx, dy;   /* where the reference's (x, y) is in this frame: (x+dx, y+dy) */
     uint8_t* g;   /* gray for the alignment */
 } frame;
@@ -47,8 +48,35 @@ static float srgb_to_lin(float v) {
     return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
 }
 
-/* a frame as linear RGB, upright */
-static int load_linear(const char* path, frame* f) {
+/* a raw's camera white balance (multipliers), for all the frames: each
+ * frame's own differs a little (auto white balance), and the merge would
+ * show the difference as colour steps where one frame hands over to the next */
+static int raw_wb(const char* path, float* mul) {
+    libraw_data_t* lr;
+    int ok = 0, k;
+
+    if (pz_format_of(path) != PZ_FMT_RAW || !(lr = libraw_init(0))) {
+        return 0;
+    }
+
+    if (libraw_open_file(lr, path) == LIBRAW_SUCCESS && lr->color.cam_mul[0] > 0 && lr->color.cam_mul[1] > 0) {
+        for (k = 0; k < 4; k++) {
+            mul[k] = lr->color.cam_mul[k];
+        }
+
+        if (mul[3] <= 0) {
+            mul[3] = mul[1];
+        }
+
+        ok = 1;
+    }
+
+    libraw_close(lr);
+    return ok;
+}
+
+/* a frame as linear RGB, upright; wb: the raw white balance to use, or NULL */
+static int load_linear(const char* path, frame* f, const float* wb) {
     memset(&f->meta, 0, sizeof(f->meta));
     pz_probe(path, &f->meta);
 
@@ -68,6 +96,14 @@ static int load_linear(const char* path, frame* f) {
         lr->params.output_color = 1; /* sRGB primaries, linear */
         lr->params.user_qual = 3;    /* AHD */
         lr->params.highlight = 0;    /* clip: clipped samples are left out anyway */
+
+        if (wb) {
+            int k;
+
+            for (k = 0; k < 4; k++) {
+                lr->params.user_mul[k] = wb[k];
+            }
+        }
 
         if (libraw_open_file(lr, path) == LIBRAW_SUCCESS && libraw_unpack(lr) == LIBRAW_SUCCESS &&
                 libraw_dcraw_process(lr) == LIBRAW_SUCCESS) {
@@ -561,6 +597,49 @@ static int write_dng(const char* path, const float* R, int W, int H, float scale
     return ok ? 0 : -1;
 }
 
+/* the median of a[0..n-1] (reordered), by a quick selection */
+static float median_of(float* a, size_t n) {
+    size_t lo = 0, hi = n - 1, k = n / 2;
+
+    while (lo < hi) {
+        float piv = a[(lo + hi) / 2];
+        size_t i = lo, j = hi;
+
+        while (i <= j) {
+            while (a[i] < piv) {
+                i++;
+            }
+
+            while (a[j] > piv) {
+                j--;
+            }
+
+            if (i <= j) {
+                float t = a[i];
+                a[i] = a[j];
+                a[j] = t;
+                i++;
+
+                if (j == 0) {
+                    break;
+                }
+
+                j--;
+            }
+        }
+
+        if (k <= j) {
+            hi = j;
+        } else if (k >= i) {
+            lo = i;
+        } else {
+            break;
+        }
+    }
+
+    return a[k];
+}
+
 /* ---- the merge ---- */
 
 int pz_hdr_merge(const char* const* paths, int n, const char* out_dng, const char* out_jpg,
@@ -571,6 +650,10 @@ int pz_hdr_merge(const char* const* paths, int n, const char* out_dng, const cha
     float* R = NULL;
     size_t np, p;
     pz_image tm = {0, 0, NULL};
+    float wb[4], *wm[PZ_MERGE_MAX];
+    int have_wb, bs = 4, bw, bh, rb;
+
+    memset(wm, 0, sizeof(wm));
 
     if (info) {
         memset(info, 0, sizeof(*info));
@@ -581,10 +664,12 @@ int pz_hdr_merge(const char* const* paths, int n, const char* out_dng, const cha
         return -1;
     }
 
+    have_wb = raw_wb(paths[0], wb);
+
     memset(f, 0, sizeof(f));
 
     for (i = 0; i < n; i++) {
-        if (load_linear(paths[i], &f[i]) != 0) {
+        if (load_linear(paths[i], &f[i], have_wb ? wb : NULL) != 0) {
             set_err(info, "cannot read %s", paths[i]);
             goto done;
         }
@@ -660,81 +745,198 @@ int pz_hdr_merge(const char* const* paths, int n, const char* out_dng, const cha
         }
     }
 
-    /* exposures from the pixels both frames see well; EXIF when too few */
+    /* exposures from the pixels both frames see well (all channels between
+     * 2% and 80% in both); EXIF when too few. Also per channel: the frames'
+     * colour balance differs by a few percent even with one white balance,
+     * which would show as a colour step where one frame hands over */
     for (i = 0; i < n; i++) {
-        float* rat;
+        float* rat[4];
         size_t cnt = 0;
+        int c;
 
         f[i].ev = 1;
+        f[i].evc[0] = f[i].evc[1] = f[i].evc[2] = 1;
 
         if (i == ref) {
             continue;
         }
 
-        rat = (float*)malloc(sizeof(float) * (np / 16 + 1));
+        for (c = 0; c < 4; c++) {
+            rat[c] = (float*)malloc(sizeof(float) * (np / 16 + 1));
+        }
 
-        for (p = 0; rat && p < np; p += 16) {
-            int x = (int)(p % W) + f[i].dx, y = (int)(p / W) + f[i].dy;
-            float a, b;
+        for (p = 0; rat[0] && rat[1] && rat[2] && rat[3] && p < np; p += 16) {
+            int x = (int)(p % W) + f[i].dx, y = (int)(p / W) + f[i].dy, ok = 1;
+            const float* va, *vb;
 
             if (x < 0 || y < 0 || x >= W || y >= H) {
                 continue;
             }
 
-            a = lum(f[ref].rgb + 3 * p);
-            b = lum(f[i].rgb + 3 * ((size_t)y * W + x));
+            va = f[ref].rgb + 3 * p;
+            vb = f[i].rgb + 3 * ((size_t)y * W + x);
 
-            if (a > 0.02f && a < 0.8f && b > 0.02f && b < 0.8f) {
-                rat[cnt++] = b / a;
+            for (c = 0; c < 3; c++) {
+                ok &= va[c] > 0.02f && va[c] < 0.8f && vb[c] > 0.02f && vb[c] < 0.8f;
+            }
+
+            if (ok) {
+                for (c = 0; c < 3; c++) {
+                    rat[c][cnt] = vb[c] / va[c];
+                }
+
+                rat[3][cnt++] = lum(vb) / lum(va);
             }
         }
 
         if (cnt > 2000) {
-            /* the median, by a quick selection */
-            size_t lo = 0, hi = cnt - 1, k = cnt / 2;
+            f[i].ev = median_of(rat[3], cnt);
 
-            while (lo < hi) {
-                float piv = rat[(lo + hi) / 2];
-                size_t a = lo, b = hi;
+            for (c = 0; c < 3; c++) {
+                f[i].evc[c] = median_of(rat[c], cnt);
+            }
+        } else if (e[i] > 0 && e[ref] > 0) {
+            f[i].ev = e[i] / e[ref];
+            f[i].evc[0] = f[i].evc[1] = f[i].evc[2] = f[i].ev;
+        }
 
-                while (a <= b) {
-                    while (rat[a] < piv) {
-                        a++;
-                    }
+        for (c = 0; c < 4; c++) {
+            free(rat[c]);
+        }
+    }
 
-                    while (rat[b] > piv) {
-                        b--;
-                    }
+    /* each frame's weight: 1 where it is well exposed, fading out towards
+     * clipping (from 0.75 of white) and towards black. Per pixel, the
+     * frame that carries a pixel would change along brightness contours, and
+     * any small disagreement between frames shows there as a step; so the
+     * weights are made smooth in space: on 4 x 4 blocks, eroded (each block
+     * the least of its neighbourhood) and then blurred over the same reach,
+     * which never gives a clipped pixel any weight but spreads each
+     * hand-over across ~0.25% of the photo */
+    bw = (W + bs - 1) / bs;
+    bh = (H + bs - 1) / bs;
+    rb = (int)lrintf(0.0025f * (W > H ? W : H) / bs);
+    rb = rb < 1 ? 1 : rb;
 
-                    if (a <= b) {
-                        float t = rat[a];
-                        rat[a] = rat[b];
-                        rat[b] = t;
-                        a++;
+    for (i = 0; i < n; i++) {
+        float* t;
+        int by;
 
-                        if (b == 0) {
-                            break;
+        wm[i] = (float*)malloc(sizeof(float) * (size_t)bw * bh);
+        t = (float*)malloc(sizeof(float) * (size_t)bw * bh);
+
+        if (!wm[i] || !t) {
+            free(t);
+            set_err(info, "out of memory%s", NULL);
+            goto done;
+        }
+
+        #pragma omp parallel for schedule(static)
+
+        for (by = 0; by < bh; by++) {
+            int bx;
+
+            for (bx = 0; bx < bw; bx++) {
+                float mn = 1;
+                int x, y;
+
+                for (y = by * bs; y < by * bs + bs && y < H; y++) {
+                    for (x = bx * bs; x < bx * bs + bs && x < W; x++) {
+                        int xx = x + f[i].dx, yy = y + f[i].dy;
+                        float w = 0;
+
+                        if (xx >= 0 && yy >= 0 && xx < W && yy < H) {
+                            const float* v = f[i].rgb + 3 * ((size_t)yy * W + xx);
+                            float mx = v[0] > v[1] ? (v[0] > v[2] ? v[0] : v[2]) : (v[1] > v[2] ? v[1] : v[2]);
+                            w = mx >= 0.97f ? 0 : mx > 0.75f ? (0.97f - mx) / 0.22f : 1;
+                            w *= mx < 0.002f ? 0.05f : mx < 0.02f ? mx / 0.02f : 1;
                         }
 
-                        b--;
+                        mn = w < mn ? w : mn;
                     }
                 }
 
-                if (k <= b) {
-                    hi = b;
-                } else if (k >= a) {
-                    lo = a;
-                } else {
-                    break;
+                wm[i][(size_t)by * bw + bx] = mn;
+            }
+        }
+
+        /* erode (a min over rb + 1 blocks, rows then columns), then two box
+         * blurs of rb / 2 + 1 */
+        {
+            int er = rb + 1, k, pass;
+
+            for (by = 0; by < bh; by++) {
+                int bx;
+
+                for (bx = 0; bx < bw; bx++) {
+                    float mn = 1;
+
+                    for (k = bx - er; k <= bx + er; k++) {
+                        float v = k >= 0 && k < bw ? wm[i][(size_t)by * bw + k] : 1;
+                        mn = v < mn ? v : mn;
+                    }
+
+                    t[(size_t)by * bw + bx] = mn;
                 }
             }
 
-            f[i].ev = rat[k];
-        } else if (e[i] > 0 && e[ref] > 0) {
-            f[i].ev = e[i] / e[ref];
+            for (by = 0; by < bh; by++) {
+                int bx;
+
+                for (bx = 0; bx < bw; bx++) {
+                    float mn = 1;
+
+                    for (k = by - er; k <= by + er; k++) {
+                        float v = k >= 0 && k < bh ? t[(size_t)k * bw + bx] : 1;
+                        mn = v < mn ? v : mn;
+                    }
+
+                    wm[i][(size_t)by * bw + bx] = mn;
+                }
+            }
+
+            for (pass = 0; pass < 2; pass++) {
+                int br = rb / 2 + 1;
+
+                for (by = 0; by < bh; by++) {
+                    int bx;
+
+                    for (bx = 0; bx < bw; bx++) {
+                        float acc = 0;
+                        int cnt = 0;
+
+                        for (k = bx - br; k <= bx + br; k++) {
+                            if (k >= 0 && k < bw) {
+                                acc += wm[i][(size_t)by * bw + k];
+                                cnt++;
+                            }
+                        }
+
+                        t[(size_t)by * bw + bx] = acc / cnt;
+                    }
+                }
+
+                for (by = 0; by < bh; by++) {
+                    int bx;
+
+                    for (bx = 0; bx < bw; bx++) {
+                        float acc = 0;
+                        int cnt = 0;
+
+                        for (k = by - br; k <= by + br; k++) {
+                            if (k >= 0 && k < bh) {
+                                acc += t[(size_t)k * bw + bx];
+                                cnt++;
+                            }
+                        }
+
+                        wm[i][(size_t)by * bw + bx] = acc / cnt;
+                    }
+                }
+            }
         }
 
-        free(rat);
+        free(t);
     }
 
     /* the merge, in the reference's units (1 = its white) */
@@ -772,13 +974,35 @@ int pz_hdr_merge(const char* const* paths, int n, const char* out_dng, const cha
                 mx = v[0] > v[1] ? (v[0] > v[2] ? v[0] : v[2]) : (v[1] > v[2] ? v[1] : v[2]);
                 any = 1;
 
-                /* clipped: out; near black: little; else by exposure */
-                w = mx >= 0.97f ? 0 : mx > 0.85f ? (0.97f - mx) / 0.12f : 1;
-                w *= mx < 0.002f ? 0.05f : mx < 0.02f ? mx / 0.02f : 1;
+                /* the smooth weight (bilinear between blocks), never for a
+                 * clipped sample; longer exposures count more */
+                {
+                    float fx = (x + 0.5f) / bs - 0.5f, fy = (y + 0.5f) / bs - 0.5f, ax, ay;
+                    int x0, y0, x1, y1;
+                    const float* m = wm[j];
+
+                    fx = fx < 0 ? 0 : fx;
+                    fy = fy < 0 ? 0 : fy;
+                    x0 = (int)fx;
+                    y0 = (int)fy;
+                    ax = fx - x0;
+                    ay = fy - y0;
+                    x0 = x0 < bw ? x0 : bw - 1;
+                    y0 = y0 < bh ? y0 : bh - 1;
+                    x1 = x0 + 1 < bw ? x0 + 1 : x0;
+                    y1 = y0 + 1 < bh ? y0 + 1 : y0;
+                    w = (m[(size_t)y0 * bw + x0] * (1 - ax) + m[(size_t)y0 * bw + x1] * ax) * (1 - ay) +
+                        (m[(size_t)y1 * bw + x0] * (1 - ax) + m[(size_t)y1 * bw + x1] * ax) * ay;
+                }
+
+                if (mx >= 0.97f) {
+                    w = 0;
+                }
+
                 w *= (float)f[j].ev;
 
                 for (c = 0; c < 3; c++) {
-                    s[c] += w * v[c] / f[j].ev;
+                    s[c] += w * v[c] / f[j].evc[c];
                 }
 
                 ws += w;
@@ -788,6 +1012,8 @@ int pz_hdr_merge(const char* const* paths, int n, const char* out_dng, const cha
                 for (c = 0; c < 3; c++) {
                     R[3 * p + c] = (float)(s[c] / ws);
                 }
+            } else if (!any) {
+                R[3 * p] = R[3 * p + 1] = R[3 * p + 2] = 0;
             } else {
                 /* clipped everywhere: the shortest exposure; black: the longest */
                 const frame* g = &f[lo];
@@ -801,9 +1027,28 @@ int pz_hdr_merge(const char* const* paths, int n, const char* out_dng, const cha
 
                 for (c = 0; c < 3; c++) {
                     float v = g->rgb[3 * ((size_t)yy * W + xx) + c];
-                    R[3 * p + c] = v < 0.02f ? f[hi].rgb[3 * p + c] / (float)f[hi].ev : v / (float)g->ev;
+                    R[3 * p + c] = v < 0.02f ? f[hi].rgb[3 * p + c] / (float)f[hi].evc[c] : v / (float)g->evc[c];
                 }
             }
+        }
+    }
+
+    if (getenv("PZ_MERGE_DUMP")) { /* debugging: the radiance and the frames */
+        FILE* df = fopen(getenv("PZ_MERGE_DUMP"), "wb");
+
+        if (df) {
+            fwrite(&W, 4, 1, df);
+            fwrite(&H, 4, 1, df);
+            fwrite(R, sizeof(float), np * 3, df);
+
+            for (i = 0; i < n; i++) {
+                fwrite(&f[i].dx, 4, 1, df);
+                fwrite(&f[i].dy, 4, 1, df);
+                fwrite(&f[i].ev, 8, 1, df);
+                fwrite(f[i].rgb, sizeof(float), np * 3, df);
+            }
+
+            fclose(df);
         }
     }
 
@@ -926,6 +1171,7 @@ done:
     for (i = 0; i < n; i++) {
         free(f[i].rgb);
         free(f[i].g);
+        free(wm[i]);
     }
 
     free(R);
