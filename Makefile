@@ -9,7 +9,8 @@ LAZDIR ?= /usr/lib/lazarus/default/
 FPC    ?= fpc
 ARCH    = x86_64-linux
 UNITS   = -Fu$(LAZDIR)lcl/units/$(ARCH) -Fu$(LAZDIR)lcl/units/$(ARCH)/gtk2 \
-          -Fu$(LAZDIR)components/lazutils/lib/$(ARCH) -Fusrc
+          -Fu$(LAZDIR)components/lazutils/lib/$(ARCH) -Fusrc \
+          -Fu$(LAZDIR)components/opengl
 FPCOPT  = -MObjFPC -Scghi -O3 -CX -XX -Xs -vewn -dLCL -dLCLgtk2 -FUbuild -Flcore -Fllib
 AI     ?= 0
 MNN_DIR ?= $(CURDIR)/third_party/mnn
@@ -59,7 +60,10 @@ JCF         ?= $(HOME)/.local/bin/jcf
 JCFCFG      := $(CURDIR)/tools/jcfsettings.cfg
 JCFRUN      ?= xvfb-run -a
 # include fragments (method bodies) cannot be parsed by JCF on their own
-PAS_SRC      = $(wildcard src/*.pas src/*.lpr tests/*.pas)
+# (the units ported from trussnet's v2m / mcxstudio2 keep their own layout,
+# so they stay comparable with the originals)
+PORTED_PAS   = src/mcxgl.pas src/mcxjd.pas src/i2megl.pas src/i2mmesh.pas src/i2mvol.pas
+PAS_SRC      = $(filter-out $(PORTED_PAS),$(wildcard src/*.pas src/*.lpr tests/*.pas))
 
 pretty: pretty-c pretty-pas
 

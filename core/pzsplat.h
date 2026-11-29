@@ -52,7 +52,7 @@ int pz_splat_save_ply(const pz_splat* s, const char* path);
 
 typedef struct {
     int nv, nf;
-    float* v;       /* 3 nv */
+    float* v;       /* 3 nv; z up: the first camera's (x, z, -y) */
     uint8_t* rgb;   /* 3 nv */
     int32_t* f;     /* 3 nf, 0-based, counter-clockwise seen from outside */
 } pz_mesh;

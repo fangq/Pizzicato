@@ -772,10 +772,16 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
         }
 
         for (k = 0; k < nv; k++) {
+            /* z up: the first camera's (x right, y down, z forward) turned to
+               (x, z, -y), a rotation (the triangles keep their winding), so a
+               mesh viewer shows the model upright */
+            out->v[3 * k] = uniq[k].p[0];
+            out->v[3 * k + 1] = uniq[k].p[2];
+            out->v[3 * k + 2] = -uniq[k].p[1];
+
             for (d = 0; d < 3; d++) {
                 float c = uniq[k].c[d];
 
-                out->v[3 * k + d] = uniq[k].p[d];
                 out->rgb[3 * k + d] = (uint8_t)lrintf((c < 0 ? 0 : c > 1 ? 1 : c) * 255);
             }
         }

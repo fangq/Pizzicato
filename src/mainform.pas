@@ -12,7 +12,7 @@ uses
   LCLType, LCLIntf, IniFiles, Math, StrUtils, Menus, DateUtils, Clipbrd, LCLProc,
   Buttons, ImgList, gdk2, ctypes, Process,
   pzcorebind, pzini, pzrender, pzlibrary, pzviews, pzicons, pzai,
-  pzsearch, pzfaces, pzcaption, pzmodels, md5;
+  pzsearch, pzfaces, pzcaption, pzmodels, pzview3d, md5;
 
 type
   TViewEntry = class
@@ -278,6 +278,7 @@ type
     FBenchLogOpen: Boolean;
     FGenAll: Boolean;
     FOpenFile: string;
+    FOpen3D: string;          // a 3-D model given on the command line
     procedure TryOpenFile;
     procedure BuildUI;
     procedure BuildEditPanel;
@@ -407,6 +408,8 @@ type
     procedure MergeDone(T: TObject);
     procedure Make3DClick(Sender: TObject);
     procedure Make3DDone(T: TObject);
+    procedure View3DClick(Sender: TObject);
+    procedure Open3DAsync(Data: PtrInt);
     procedure UndoClick(Sender: TObject);
     procedure RedoClick(Sender: TObject);
     procedure UndoAllClick(Sender: TObject);
@@ -620,6 +623,10 @@ begin
       Continue; // their on/off
     if (A <> '') and (A[1] <> '-') and DirectoryExists(A) then
       Lib.AddRoot(ExcludeTrailingPathDelimiter(ExpandFileName(A)))
+    else if (A <> '') and (A[1] <> '-') and FileExists(A) and
+      AnsiMatchText(ExtractFileExt(A), ['.bmsh', '.jmsh']) then
+      { a 3-D model: the 3-D viewer, once the window is up }
+      FOpen3D := ExpandFileName(A)
     else if (A <> '') and (A[1] <> '-') and FileExists(A) then
     begin
       { a single photo: show its folder and open it in the editor }
@@ -704,6 +711,8 @@ begin
     if FOpenFile = '' then
       Application.QueueAsyncCall(@RestoreView, 0);
     TryOpenFile;
+    if FOpen3D <> '' then
+      Application.QueueAsyncCall(@Open3DAsync, 0);
     Lib.StartScan;
     SLog('scan started');
     Lib.QueueBackgroundGen;
@@ -5342,6 +5351,18 @@ begin
   if S.OutPly <> '' then
     Out := Out + ' and ' + ExtractFileName(S.OutPly);
   Status.SimpleText := Format('3-D model saved: %s  (%s)', [Out, S.Info]);
+  PzShow3D(S.OutMesh);
+end;
+
+procedure TMainForm.View3DClick(Sender: TObject);
+begin
+  PzShow3D('');
+end;
+
+procedure TMainForm.Open3DAsync(Data: PtrInt);
+begin
+  PzShow3D(FOpen3D);
+  FOpen3D := '';
 end;
 
 function AskExportScale(out Scale: Integer): Boolean;
@@ -6936,6 +6957,7 @@ begin
   Item(M, 'Hide / Unhide', 'hide', @MHideClick);
   Item(M, 'Merge Bracketed Photos to HDR…', 'hdrmerge', @MergeHDRClick);
   Item(M, 'Make 3-D Model from Selected Photos…', '', @Make3DClick);
+  Item(M, '3-D Viewer…', '', @View3DClick);
   Sep(M);
   Item(M, 'Open with Default Application', '', @MDefaultAppClick);
   Item(M, 'Show in File Manager', 'folder', @MShowFileClick);
@@ -6997,6 +7019,8 @@ begin
         Enabled := FEditMode
       else if Caption = 'Open in Editor' then
         Enabled := not FEditMode and (Grid.Selected <> nil)
+      else if Caption = '3-D Viewer…' then
+        Enabled := True
       else if (M.Caption = '&Photo') or (M.Caption = 'F&ix') or
         ((M.Caption = '&AI') and (Tag >= MT_DENOISE)) or
         (Caption = 'Undo All Edits') or (Caption = 'Copy Edits') or
