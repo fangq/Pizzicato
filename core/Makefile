@@ -29,10 +29,13 @@ pzmerge.o: pzmerge.c pzcore.h
 pzlens.o: pzlens.c pzcore.h
 	$(CC) $(CFLAGS) $(INCS) -c $< -o $@
 
-libpzcore.a: pzcore.o pzmerge.o pzlens.o
+pzsplat.o: pzsplat.c pzsplat.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+libpzcore.a: pzcore.o pzmerge.o pzlens.o pzsplat.o
 	ar rcs $@ $^
 
-pzai_mnn.o: pzai.cpp pzai.h pzcore.h
+pzai_mnn.o: pzai.cpp pzai.h pzcore.h pzsplat.h
 	$(CXX) $(CXXFLAGS) -I$(MNN_DIR)/include -c $< -o $@
 
 pzai_stub.o: pzai_stub.c pzai.h pzcore.h

@@ -114,6 +114,19 @@ int  pz_ai_caption_open(const char* dir, int device, pz_ai** h);
  * with the NUL); the same photo always gets the same caption */
 int  pz_ai_caption(pz_ai* h, const pz_image* img, char* text, int max);
 
+/* ---- 3-D from photos (AnySplat: VGGT-1B + a Gaussian head, MIT) ----
+ * n photos (2..32; best 3..8 of one subject from different sides) -> 3-D
+ * Gaussians (.ply, 3DGS's layout; NULL: none) and a coloured surface mesh
+ * (JMesh: .bmsh binary, else .jmsh text; NULL: none). backbone/heads: the
+ * two halves of tools/export_anysplat.py. Each photo is cropped to its
+ * centre square at 448 px. The backbone runs on the GPU up to 8 photos
+ * (PZ_SPLAT_GPU_MAX), else on the CPU; res: the mesh grid (0 = 256).
+ * cb gets (done, n + 2). info (may be NULL) gets a one-line summary.
+ * 0, 1 when cancelled, negative on error. */
+int  pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
+                      const char* ply, const char* mesh, int res, pz_ai_progress cb, void* user,
+                      char* info, int infolen);
+
 #ifdef __cplusplus
 }
 #endif

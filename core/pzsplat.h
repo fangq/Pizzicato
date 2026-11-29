@@ -1,0 +1,78 @@
+/*
+ * pzsplat - 3-D Gaussians and a surface mesh from a few photos (AnySplat's
+ * network output; core/pzai.cpp runs the network)
+ *
+ * The network (tools/export_anysplat.py) gives, for V views of S x S pixels:
+ *   pose  [V, 9]        VGGT's absT_quaR_FoV: world-to-camera translation,
+ *                       rotation quaternion (x y z w), vertical and
+ *                       horizontal field of view; the first camera is the
+ *                       world frame
+ *   depth [V, S, S]     depth along each camera's z
+ *   conf  [V, S, S]     the depth's confidence (1 + exp: >= 1)
+ *   gs    [V, 84, S, S] per pixel: density, 3 scales, 4 rotation (x y z w),
+ *                       75 spherical-harmonic coefficients (3 colours x 25),
+ *                       and the fusion confidence
+ * Everything here is plain C on those arrays.
+ */
+#ifndef PZSPLAT_H
+#define PZSPLAT_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PZ_SPLAT_FEAT 84
+#define PZ_SPLAT_SH 25 /* degree 4 */
+
+/* the cameras: world-to-camera [R | t] (3 x 4, row-major) and pixel
+ * intrinsics, for view i at w2c + 12 i and k + 4 i (fx fy cx cy) */
+void pz_splat_cameras(int V, int S, const float* pose, float* w2c, float* k);
+
+typedef struct {
+    int n;
+    float* pos;      /* 3n */
+    float* scale;    /* 3n, world units */
+    float* rot;      /* 4n, unit quaternion w x y z */
+    float* opacity;  /* n, 0..1 */
+    float* sh;       /* n * 3 * 25, per colour 25 coefficients (DC first) */
+} pz_splat;
+
+/* AnySplat's Gaussians: every pixel unprojected, then merged per voxel of
+ * `voxel` world units (0.002 in AnySplat) with weights softmax(confidence);
+ * Gaussians below `min_opacity` are dropped (0: keep all). 0 or -1. */
+int pz_splat_build(int V, int S, const float* pose, const float* depth, const float* gs, float voxel,
+                   float min_opacity, pz_splat* out);
+void pz_splat_free(pz_splat* s);
+
+/* the usual 3DGS .ply (binary; spherical harmonics to degree 3, opacity as a
+ * logit, log scales): what splat viewers read. 0 or -1. */
+int pz_splat_save_ply(const pz_splat* s, const char* path);
+
+typedef struct {
+    int nv, nf;
+    float* v;       /* 3 nv */
+    uint8_t* rgb;   /* 3 nv */
+    int32_t* f;     /* 3 nf, 0-based, counter-clockwise seen from outside */
+} pz_mesh;
+
+/* a surface: the depth maps fused into a truncated signed distance field on
+ * a grid `res` cells along the scene's longest side (256), confidences below
+ * each view's `keep` quantile dropped (0.3: the least sure 30%), then
+ * marching tetrahedra. images: the views, [V, 3, S, S] RGB in 0..1, for the
+ * vertex colours. 0 or -1. */
+int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const float* conf, const float* images,
+                  int res, float keep, pz_mesh* out);
+void pz_mesh_free(pz_mesh* m);
+
+/* JMesh (neurojson.org/jmesh): MeshVertex3 {Data, Properties.Color} and
+ * MeshTri3 (1-based), arrays zlib-compressed as JData annotated arrays;
+ * binary 1 writes BJData (.bmsh), 0 text JSON (.jmsh). 0 or -1. */
+int pz_mesh_save_jmesh(const pz_mesh* m, const char* path, int binary);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -14,6 +14,9 @@
  *        the photo at full size, or fitted in size x size; also out.depth.png)
  *   pzai_cli [-d ...] [-t size] --restore-faces yunet.mnn gfpgan.mnn photo out.jpg
  *       (GFPGAN on each face; the photo at full size or fitted in size x size)
+ *   pzai_cli [-d ...] [-t res] --splat backbone.mnn heads.mnn out.ply out.(jmsh|bmsh) photo...
+ *       (AnySplat: 3-D Gaussians and a coloured mesh from 2..32 photos; res:
+ *        the mesh grid, 256; "-" skips an output)
  *   pzai_cli [-d ...] --remove sam_enc.mnn sam_dec.mnn lama.mnn photo "x,y" out.jpg
  *       (select the subject at x,y -- 0..1 of the photo -- and remove it;
  *        also writes out.jpg.mask.png-like out.mask.pgm)
@@ -76,6 +79,8 @@ int main(int argc, char** argv) {
             clip = 6;
         } else if (!strcmp(argv[i], "--restore-faces")) {
             clip = 7;
+        } else if (!strcmp(argv[i], "--splat")) {
+            clip = 8;
         } else if (na < 64) {
             a[na++] = argv[i];
         }
@@ -159,6 +164,41 @@ int main(int argc, char** argv) {
         }
 
         pz_ai_close(h);
+        return 0;
+    }
+
+    if (clip == 8 && na >= 6) {
+        int np = na - 4, k, rc;
+        pz_image* ph = (pz_image*)calloc((size_t)np, sizeof(pz_image));
+        char info[256];
+        double t0 = now();
+
+        for (k = 0; k < np; k++) {
+            pz_meta meta;
+
+            if (pz_load(a[4 + k], 1024, 1024, 0, ph + k, &meta) != 0) {
+                fprintf(stderr, "cannot load %s\n", a[4 + k]);
+                return 1;
+            }
+        }
+
+        fprintf(stderr, "%d photos loaded in %.0f ms\n", np, (now() - t0) * 1e3);
+        t0 = now();
+        rc = pz_ai_splat_make(a[0], a[1], device, ph, np, strcmp(a[2], "-") ? a[2] : NULL,
+                              strcmp(a[3], "-") ? a[3] : NULL, tile, progress, NULL, info, sizeof(info));
+
+        for (k = 0; k < np; k++) {
+            pz_free(ph + k);
+        }
+
+        free(ph);
+
+        if (rc != 0) {
+            fprintf(stderr, "splat: %s\n", pz_ai_error());
+            return 1;
+        }
+
+        printf("%s in %.1f s\n", info, now() - t0);
         return 0;
     }
 

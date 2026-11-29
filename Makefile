@@ -20,7 +20,7 @@ export AI MNN_DIR
 
 all: pizzicato
 
-core/libpzcore.a: core/pzcore.c core/pzmerge.c core/pzlens.c core/pzcore.h
+core/libpzcore.a: core/pzcore.c core/pzmerge.c core/pzlens.c core/pzsplat.c core/pzcore.h core/pzsplat.h
 	$(MAKE) -C core libpzcore.a pzbench
 
 core/libpzai.a: FORCE

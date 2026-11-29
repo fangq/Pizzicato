@@ -7,6 +7,7 @@
  * RESIZE_STATUS check because resizeSession reports out-of-memory only there.
  */
 #include "pzai.h"
+#include "pzsplat.h"
 
 /* makes MNNDeviceContext visible, for choosing one of several GPUs */
 #define MNN_USER_SET_DEVICE
@@ -2313,4 +2314,285 @@ extern "C" int pz_ai_caption(pz_ai* h, const pz_image* img, char* text, int max)
 
     return 0;
 #endif
+}
+
+/* ---------------- 3-D from photos (AnySplat) ---------------- */
+
+static bool all_finite(const float* v, size_t n) {
+    for (size_t i = 0; i < n; i += 7) {
+        if (!std::isfinite(v[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/* the backbone (all views at once): pose [V, 9] and the four layers' tokens
+ * [V, 4, P, 2048] */
+static int splat_backbone(pz_ai* h, const std::vector<float>& rgb, int V, int S, std::vector<float>& pose,
+                          std::vector<float>& tok) {
+    MNN::Tensor* in = h->net->getSessionInput(h->sess, "images");
+
+    if (!in) {
+        return fail("not AnySplat's backbone");
+    }
+
+    h->net->resizeTensor(in, {V, 3, S, S});
+    h->net->resizeSession(h->sess);
+    int status = 0;
+    h->net->getSessionInfo(h->sess, MNN::Interpreter::RESIZE_STATUS, &status);
+
+    if (status != 0) {
+        return fail("cannot allocate the 3-D model's buffers");
+    }
+
+    /* the input every run: MNN may use its buffer as scratch */
+    std::unique_ptr<MNN::Tensor> hin(new MNN::Tensor(in, MNN::Tensor::CAFFE));
+    memcpy(hin->host<float>(), rgb.data(), rgb.size() * sizeof(float));
+    in->copyFromHostTensor(hin.get());
+
+    if (h->net->runSession(h->sess) != MNN::NO_ERROR) {
+        return fail("MNN runSession failed");
+    }
+
+    if (h->cache_dirty) {
+        h->net->updateCacheFile(h->sess);
+        h->cache_dirty = false;
+    }
+
+    MNN::Tensor* po = h->net->getSessionOutput(h->sess, "pose");
+    MNN::Tensor* to = h->net->getSessionOutput(h->sess, "tokens");
+
+    if (!po || !to) {
+        return fail("not AnySplat's backbone");
+    }
+
+    MNN::Tensor hp(po, MNN::Tensor::CAFFE), ht(to, MNN::Tensor::CAFFE);
+    po->copyToHostTensor(&hp);
+    to->copyToHostTensor(&ht);
+    pose.assign(hp.host<float>(), hp.host<float>() + hp.elementSize());
+    tok.assign(ht.host<float>(), ht.host<float>() + ht.elementSize());
+
+    if (pose.size() != (size_t)V * 9 || !all_finite(pose.data(), pose.size()) ||
+            !all_finite(tok.data(), tok.size())) {
+        return fail("the 3-D model's output is not finite");
+    }
+
+    return 0;
+}
+
+extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
+                                const char* ply, const char* mesh, int res, pz_ai_progress cb, void* user,
+                                char* info, int infolen) {
+    const int S = 448;
+    const size_t P = (size_t)S * S;
+    g_err.clear();
+
+    if (info && infolen > 0) {
+        info[0] = 0;
+    }
+
+    if (n < 2 || n > 32 || !photos) {
+        return fail("3-D needs 2 to 32 photos");
+    }
+
+    /* each photo: its short side to 448, the centre square (AnySplat's
+     * process_image), as planar RGB in 0..1 */
+    std::vector<float> rgb((size_t)n * 3 * P);
+
+    for (int v = 0; v < n; v++) {
+        const pz_image* im = photos + v;
+
+        if (!im->px || im->w < 8 || im->h < 8) {
+            return fail("a photo is empty");
+        }
+
+        int w = im->w <= im->h ? S : (int)((long long)im->w * S / im->h);
+        int hh = im->w <= im->h ? (int)((long long)im->h * S / im->w) : S;
+        pz_image r = {0, 0, NULL};
+
+        if (pz_resize(im, w, hh, &r) != 0) {
+            return fail("out of memory");
+        }
+
+        int x0 = (w - S) / 2, y0 = (hh - S) / 2;
+        float* o = rgb.data() + (size_t)v * 3 * P;
+
+        for (int y = 0; y < S; y++) {
+            for (int x = 0; x < S; x++) {
+                uint32_t p = r.px[(size_t)(y + y0) * w + x + x0];
+                size_t k = (size_t)y * S + x;
+                o[k] = ((p >> 16) & 255) / 255.f;
+                o[P + k] = ((p >> 8) & 255) / 255.f;
+                o[2 * P + k] = (p & 255) / 255.f;
+            }
+        }
+
+        pz_free(&r);
+    }
+
+    /* the backbone: global attention over all views' tokens, so its memory
+       grows with the square of the count; the GPU holds 8 at 448 px (12 GB) */
+    int gmax = 8;
+    const char* gm = getenv("PZ_SPLAT_GPU_MAX");
+
+    if (gm && *gm) {
+        gmax = atoi(gm);
+    }
+
+    std::vector<float> pose, tok;
+    std::string be;
+    int rc = -1;
+
+    for (int pass = 0; pass < 2 && rc != 0; pass++) {
+        int dev = pass == 0 && n <= gmax ? device : PZ_AI_CPU;
+        pz_ai* h = nullptr;
+
+        if (pass == 1 && dev == PZ_AI_CPU && be == "cpu") {
+            break;    /* the CPU already failed */
+        }
+
+        if (pz_ai_open(backbone, dev, -1, 0, &h) != 0) {
+            return -1;
+        }
+
+        be = pz_ai_backend(h);
+        rc = splat_backbone(h, rgb, n, S, pose, tok);
+        pz_ai_close(h);
+    }
+
+    if (rc != 0) {
+        return -1;
+    }
+
+    if (cb && cb(user, 1, n + 2)) {
+        return 1;
+    }
+
+    /* the heads, one view at a time: depth, its confidence, the Gaussians */
+    std::vector<float> depth((size_t)n * P), conf((size_t)n * P), gs((size_t)n * PZ_SPLAT_FEAT * P);
+    {
+        pz_ai* h = nullptr;
+
+        if (pz_ai_open(heads, device, -1, 0, &h) != 0) {
+            return -1;
+        }
+
+        MNN::Tensor* ii = h->net->getSessionInput(h->sess, "image");
+        MNN::Tensor* ti = h->net->getSessionInput(h->sess, "tokens");
+
+        if (!ii || !ti) {
+            pz_ai_close(h);
+            return fail("not AnySplat's heads");
+        }
+
+        std::unique_ptr<MNN::Tensor> hi(new MNN::Tensor(ii, MNN::Tensor::CAFFE));
+        std::unique_ptr<MNN::Tensor> ht(new MNN::Tensor(ti, MNN::Tensor::CAFFE));
+        size_t per = (size_t)ht->elementSize();
+
+        if (per * n != tok.size() || (size_t)hi->elementSize() != 3 * P) {
+            pz_ai_close(h);
+            return fail("AnySplat's backbone and heads do not match");
+        }
+
+        for (int v = 0; v < n; v++) {
+            memcpy(hi->host<float>(), rgb.data() + (size_t)v * 3 * P, 3 * P * sizeof(float));
+            memcpy(ht->host<float>(), tok.data() + (size_t)v * per, per * sizeof(float));
+            ii->copyFromHostTensor(hi.get());
+            ti->copyFromHostTensor(ht.get());
+
+            if (h->net->runSession(h->sess) != MNN::NO_ERROR) {
+                pz_ai_close(h);
+                return fail("MNN runSession failed");
+            }
+
+            if (h->cache_dirty) {
+                h->net->updateCacheFile(h->sess);
+                h->cache_dirty = false;
+            }
+
+            struct {
+                const char* name;
+                float* dst;
+                size_t n;
+            } outs[3] = {{"depth", depth.data() + (size_t)v * P, P}, {"depth_conf", conf.data() + (size_t)v * P, P},
+                {"gs", gs.data() + (size_t)v * PZ_SPLAT_FEAT * P, PZ_SPLAT_FEAT * P}
+            };
+
+            for (auto& o : outs) {
+                MNN::Tensor* t = h->net->getSessionOutput(h->sess, o.name);
+
+                if (!t) {
+                    pz_ai_close(h);
+                    return fail("not AnySplat's heads");
+                }
+
+                MNN::Tensor ho(t, MNN::Tensor::CAFFE);
+                t->copyToHostTensor(&ho);
+
+                if ((size_t)ho.elementSize() != o.n) {
+                    pz_ai_close(h);
+                    return fail("unexpected 3-D output shape");
+                }
+
+                memcpy(o.dst, ho.host<float>(), o.n * sizeof(float));
+            }
+
+            if (cb && cb(user, 2 + v, n + 2)) {
+                pz_ai_close(h);
+                return 1;
+            }
+        }
+
+        pz_ai_close(h);
+    }
+
+    int ng = 0, nv = 0, nf = 0;
+
+    if (ply && *ply) {
+        pz_splat sp;
+
+        if (pz_splat_build(n, S, pose.data(), depth.data(), gs.data(), 0.002f, 0.005f, &sp) != 0) {
+            return fail("cannot build the Gaussians");
+        }
+
+        ng = sp.n;
+        int e = pz_splat_save_ply(&sp, ply);
+        pz_splat_free(&sp);
+
+        if (e != 0) {
+            return fail(std::string("cannot write ") + ply);
+        }
+    }
+
+    if (mesh && *mesh) {
+        pz_mesh m;
+        size_t L = strlen(mesh);
+        int bin = L > 5 && !strcmp(mesh + L - 5, ".bmsh");
+
+        if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, &m) != 0) {
+            return fail("cannot build the mesh");
+        }
+
+        nv = m.nv;
+        nf = m.nf;
+        int e = pz_mesh_save_jmesh(&m, mesh, bin);
+        pz_mesh_free(&m);
+
+        if (e != 0) {
+            return fail(std::string("cannot write ") + mesh);
+        }
+    }
+
+    if (cb) {
+        cb(user, n + 2, n + 2);
+    }
+
+    if (info && infolen > 0) {
+        snprintf(info, (size_t)infolen, "%d photos (%s): %d Gaussians, a mesh of %d vertices and %d triangles", n,
+                 be.c_str(), ng, nv, nf);
+    }
+
+    return 0;
 }

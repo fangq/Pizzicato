@@ -187,3 +187,21 @@ int pz_ai_depth(pz_ai* h, const pz_image* img, int ow, int oh, pz_image* out) {
     (void)out;
     return -1;
 }
+
+int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
+                     const char* ply, const char* mesh, int res, pz_ai_progress cb, void* user,
+                     char* info, int infolen) {
+    (void)backbone;
+    (void)heads;
+    (void)device;
+    (void)photos;
+    (void)n;
+    (void)ply;
+    (void)mesh;
+    (void)res;
+    (void)cb;
+    (void)user;
+    (void)info;
+    (void)infolen;
+    return -1;
+}
