@@ -2590,8 +2590,18 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
     }
 
     if (info && infolen > 0) {
-        snprintf(info, (size_t)infolen, "%d photos (%s): %d Gaussians, a mesh of %d vertices and %d triangles", n,
-                 be.c_str(), ng, nv, nf);
+        std::string what;
+
+        if (ply && *ply) {
+            what = std::to_string(ng) + " Gaussians";
+        }
+
+        if (mesh && *mesh) {
+            what += (what.empty() ? "" : ", ") + std::string("a mesh of ") + std::to_string(nv) + " vertices and " +
+                    std::to_string(nf) + " triangles";
+        }
+
+        snprintf(info, (size_t)infolen, "%d photos (%s): %s", n, be.c_str(), what.c_str());
     }
 
     return 0;

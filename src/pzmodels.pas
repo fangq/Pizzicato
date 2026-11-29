@@ -28,7 +28,7 @@ const
     "...&file=" prefix works as well as a directory URL ending in /) }
   PZ_MODELS_URL_DEFAULT = '';
 
-  PZ_BUNDLES: array[0..10] of TPzBundle = (
+  PZ_BUNDLES: array[0..11] of TPzBundle = (
     (Name: 'denoise'; Title: 'AI Denoise'; Zip: 'pizzicato-denoise-v1.zip';
     Bytes: 214624528; Sha256:
     '2e954b40f9af3272cfb878c2f3b0cb6def03e9da8ede202073aaea3339f6dd92';
@@ -78,7 +78,11 @@ const
     'a1c4105dc04dc4b4940c1e8da5f88d721fd3927a2d4c3a6e53c8aee83704c724';
     Files: 'smolvlm256m/config.json smolvlm256m/llm_config.json smolvlm256m/llm.mnn ' +
     'smolvlm256m/llm.mnn.weight smolvlm256m/visual.mnn smolvlm256m/visual.mnn.weight ' +
-    'smolvlm256m/tokenizer.mtok smolvlm256m/embeddings_bf16.bin')
+    'smolvlm256m/tokenizer.mtok smolvlm256m/embeddings_bf16.bin'),
+    (Name: '3d'; Title: '3-D model from photos (AnySplat)'; Zip: 'pizzicato-3d-v1.zip';
+    Bytes: 1892411091; Sha256:
+    '50e2d0e4f7734701223c84ab45d1cadeb86ab29d60f1ff57336f7929da52ec29';
+    Files: 'anysplat_backbone.mnn anysplat_backbone.mnn.weight anysplat_heads.mnn')
     );
 
 { PZ_MODELS_URL, else the built-in address ('' = none) }

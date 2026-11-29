@@ -267,6 +267,7 @@ type
     FTreeDirty: Boolean;
     FDirtyFolders: TList;
     FMergeFolder: TPzFolder;  // where an HDR merge is writing
+    FSplatBusy: Boolean;      // a 3-D model is being made
     FCurLevel: Integer;        // quality level currently displayed
     FLastRenderMs: Double;
     FOpenT0: Double;
@@ -404,6 +405,8 @@ type
     procedure ExportClick(Sender: TObject);
     procedure MergeHDRClick(Sender: TObject);
     procedure MergeDone(T: TObject);
+    procedure Make3DClick(Sender: TObject);
+    procedure Make3DDone(T: TObject);
     procedure UndoClick(Sender: TObject);
     procedure RedoClick(Sender: TObject);
     procedure UndoAllClick(Sender: TObject);
@@ -5102,6 +5105,245 @@ begin
   Lib.StartScan;
 end;
 
+{ ---------------- 3-D model from photos (AnySplat) ---------------- }
+
+type
+  TSplatThread = class(TThread)
+    Paths: TStringList;
+    OutMesh, OutPly: string;
+    RC, Step, Steps: Integer;
+    Info, Err: string;
+    procedure Execute; override;
+    procedure ShowStep;
+    procedure Done;
+    destructor Destroy; override;
+  end;
+
+function SplatProgress(user: Pointer; done, total: cint): cint; cdecl;
+var
+  T: TSplatThread;
+begin
+  T := TSplatThread(user);
+  T.Step := done;
+  T.Steps := total;
+  TThread.Synchronize(T, @T.ShowStep);
+  Result := 0;
+end;
+
+procedure TSplatThread.Execute;
+var
+  Img: array of Tpz_image;
+  Meta: Tpz_meta;
+  i, n: Integer;
+  Buf: array[0..255] of AnsiChar;
+begin
+  RC := -1;
+  SetLength(Img, Paths.Count);
+  n := 0;
+  try
+    { the photos upright at up to 1024 px: the network sees 448 }
+    for i := 0 to Paths.Count - 1 do
+    begin
+      PzInit(Img[n]);
+      if pz_load(PAnsiChar(Paths[i]), 1024, 1024, 0, @Img[n], @Meta) <> 0 then
+      begin
+        Err := 'cannot read ' + ExtractFileName(Paths[i]);
+        Exit;
+      end;
+      Inc(n);
+    end;
+    Steps := n + 2;
+    Buf[0] := #0;
+    RC := pz_ai_splat_make(PAnsiChar(PzAIModelDir + '/' + SPLAT_BACKBONE_FILE),
+      PAnsiChar(PzAIModelDir + '/' + SPLAT_HEADS_FILE),
+      IfThen(GetEnvironmentVariable('PZ_AI_DEVICE') = 'cpu', PZ_AI_CPU, PZ_AI_OPENCL),
+      @Img[0], n, PAnsiChar(Pointer(OutPly)), PAnsiChar(Pointer(OutMesh)), 0,
+      @SplatProgress, Self, @Buf[0], SizeOf(Buf));
+    Info := StrPas(PAnsiChar(@Buf[0]));
+    if RC <> 0 then
+      Err := StrPas(pz_ai_error);
+  finally
+    for i := 0 to n - 1 do
+      pz_free(@Img[i]);
+    PzAICloseThread;
+    Synchronize(@Done);
+  end;
+end;
+
+procedure TSplatThread.ShowStep;
+begin
+  if Step <= 0 then
+    MainFrm.Status.SimpleText :=
+      Format('Making a 3-D model from %d photos: loading …', [Paths.Count])
+  else if Step = 1 then
+    MainFrm.Status.SimpleText :=
+      Format('Making a 3-D model from %d photos: depth …', [Paths.Count])
+  else if Step < Steps then
+    MainFrm.Status.SimpleText :=
+      Format('Making a 3-D model from %d photos: photo %d of %d …',
+      [Paths.Count, Step - 1, Steps - 2])
+  else
+    MainFrm.Status.SimpleText :=
+      Format('Making a 3-D model from %d photos: the mesh …', [Paths.Count]);
+end;
+
+procedure TSplatThread.Done;
+begin
+  MainFrm.Make3DDone(Self);
+end;
+
+destructor TSplatThread.Destroy;
+begin
+  Paths.Free;
+  inherited Destroy;
+end;
+
+procedure TMainForm.Make3DClick(Sender: TObject);
+var
+  L: TList;
+  F: TForm;
+  Lbl: TLabel;
+  R: TRadioGroup;
+  Cb: TCheckBox;
+  B1, B2: TButton;
+  SD: TSaveDialog;
+  T: TSplatThread;
+  i: Integer;
+  Names: TStringList;
+  Base, Ext: string;
+  Ply: Boolean;
+begin
+  if FSplatBusy then
+  begin
+    MessageDlg('3-D Model', 'A 3-D model is already being made.',
+      mtInformation, [mbOK], 0);
+    Exit;
+  end;
+  if not PzAIAvailable then
+  begin
+    MessageDlg('3-D Model', 'This Pizzicato was built without AI support (make AI=1).',
+      mtInformation, [mbOK], 0);
+    Exit;
+  end;
+  if not PzBundleInstalled('3d') and not PzModelsDialog(['3d'],
+    'Making a 3-D model needs the 3-D model (AnySplat, about 2 GB).') then
+    Exit;
+  L := TList.Create;
+  Names := TStringList.Create;
+  try
+    TrayPhotos(L);
+    if (L.Count < 2) or (L.Count > SPLAT_MAX_PHOTOS) then
+    begin
+      MessageDlg('3-D Model', Format('Select 2 to %d photos of one subject taken from ' +
+        'different sides (3 to 8 work best), then Make 3-D Model.',
+        [SPLAT_MAX_PHOTOS]), mtInformation, [mbOK], 0);
+      Exit;
+    end;
+    F := TForm.CreateNew(nil);
+    try
+      F.Caption := Format('3-D model from %d photos', [L.Count]);
+      F.Width := 460;
+      F.Height := 330;
+      F.Position := poOwnerFormCenter;
+      Lbl := TLabel.Create(F);
+      Lbl.Parent := F;
+      Lbl.SetBounds(12, 10, 436, 104);
+      Lbl.WordWrap := True;
+      Lbl.AutoSize := False;
+      Lbl.Caption := 'The photos are cropped to their centre square and seen at ' +
+        '448 x 448 pixels (what the model was trained at); edits are not applied. ' +
+        'Up to 8 photos run on the GPU, more on the CPU (slower). The first run ' +
+        'takes about 20 seconds to set up.';
+      R := TRadioGroup.Create(F);
+      R.Parent := F;
+      R.SetBounds(10, 120, 440, 80);
+      R.Caption := 'Mesh (JMesh)';
+      R.Items.Add('Binary (.bmsh, smaller)');
+      R.Items.Add('Text JSON (.jmsh)');
+      R.ItemIndex := 0;
+      Cb := TCheckBox.Create(F);
+      Cb.Parent := F;
+      Cb.SetBounds(14, 210, 436, 24);
+      Cb.Caption := 'Also save the 3-D Gaussians (.ply for splat viewers)';
+      Cb.Checked := False;
+      B1 := TButton.Create(F);
+      B1.Parent := F;
+      B1.SetBounds(270, 284, 84, 30);
+      B1.Caption := 'Save As…';
+      B1.ModalResult := mrOk;
+      B1.Default := True;
+      B2 := TButton.Create(F);
+      B2.Parent := F;
+      B2.SetBounds(364, 284, 84, 30);
+      B2.Caption := 'Cancel';
+      B2.ModalResult := mrCancel;
+      B2.Cancel := True;
+      if F.ShowModal <> mrOk then
+        Exit;
+      Ext := IfThen(R.ItemIndex = 0, '.bmsh', '.jmsh');
+      Ply := Cb.Checked;
+    finally
+      F.Free;
+    end;
+    for i := 0 to L.Count - 1 do
+      Names.Add(TPzPhoto(L[i]).Name);
+    Names.Sort;
+    { by default next to the photos, named after the first of them }
+    Base := IncludeTrailingPathDelimiter(TPzPhoto(L[0]).Folder.Path) +
+      ChangeFileExt(Names[0], '') + '_3D';
+    SD := TSaveDialog.Create(nil);
+    try
+      SD.Title := 'Save the 3-D model as';
+      SD.Filter := IfThen(Ext = '.bmsh', 'JMesh binary (*.bmsh)|*.bmsh',
+        'JMesh text (*.jmsh)|*.jmsh');
+      SD.DefaultExt := Copy(Ext, 2, 4);
+      SD.InitialDir := ExtractFileDir(Base);
+      SD.FileName := ExtractFileName(FreeName(Base, Ext));
+      SD.Options := SD.Options + [ofOverwritePrompt];
+      if not SD.Execute then
+        Exit;
+      Base := SD.FileName;
+    finally
+      SD.Free;
+    end;
+    if LowerCase(ExtractFileExt(Base)) <> Ext then
+      Base := Base + Ext;
+    T := TSplatThread.Create(True);
+    T.FreeOnTerminate := True;
+    T.Paths := TStringList.Create;
+    for i := 0 to L.Count - 1 do
+      T.Paths.Add(TPzPhoto(L[i]).Path);
+    T.OutMesh := Base;
+    if Ply then
+      T.OutPly := ChangeFileExt(Base, '.ply');
+    FSplatBusy := True;
+    T.Start;
+    Status.SimpleText := Format('Making a 3-D model from %d photos …', [L.Count]);
+  finally
+    Names.Free;
+    L.Free;
+  end;
+end;
+
+procedure TMainForm.Make3DDone(T: TObject);
+var
+  S: TSplatThread;
+  Out: string;
+begin
+  S := TSplatThread(T);
+  FSplatBusy := False;
+  if S.RC <> 0 then
+  begin
+    Status.SimpleText := '3-D model failed';
+    MessageDlg('3-D Model', 'Making the 3-D model failed: ' + S.Err, mtError, [mbOK], 0);
+    Exit;
+  end;
+  Out := ExtractFileName(S.OutMesh);
+  if S.OutPly <> '' then
+    Out := Out + ' and ' + ExtractFileName(S.OutPly);
+  Status.SimpleText := Format('3-D model saved: %s  (%s)', [Out, S.Info]);
+end;
+
 function AskExportScale(out Scale: Integer): Boolean;
 var
   F: TForm;
@@ -6693,6 +6935,7 @@ begin
   Item(M, 'Add Tag…', 'tag', @TTagClick);
   Item(M, 'Hide / Unhide', 'hide', @MHideClick);
   Item(M, 'Merge Bracketed Photos to HDR…', 'hdrmerge', @MergeHDRClick);
+  Item(M, 'Make 3-D Model from Selected Photos…', '', @Make3DClick);
   Sep(M);
   Item(M, 'Open with Default Application', '', @MDefaultAppClick);
   Item(M, 'Show in File Manager', 'folder', @MShowFileClick);
