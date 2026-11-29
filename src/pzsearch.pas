@@ -418,17 +418,21 @@ begin
     end
     else
       FError := Err;
-    if pz_ai_open(PAnsiChar(ClipFile('clip_vision.mnn')), PZ_AI_OPENCL, -1,
-      0, @H) <> 0 then
-    begin
-      FError := StrPas(pz_ai_error);
-      Exit;
-    end;
     sqlite3_prepare_v2(DB, 'INSERT OR REPLACE INTO clip(id, emb) VALUES(?, ?)',
       -1, @Ins, nil);
     sqlite3_prepare_v2(DB, 'SELECT data FROM thumbs WHERE id=?', -1, @Get, nil);
     while not Terminated do
     begin
+      { the GPU wanted elsewhere (a 3-D model): the model off it until it is back }
+      if PzGpuHeld then
+      begin
+        if H <> nil then
+          pz_ai_close(H);
+        H := nil;
+        while PzGpuHeld and not Terminated do
+          Sleep(100);
+        Continue;
+      end;
       { the thumbnails without an embedding }
       Todo := nil;
       n := 0;
@@ -456,7 +460,16 @@ begin
       end;
       { newest photos (highest ids) first }
       k := n - 1;
-      while (k >= 0) and not Terminated do
+      { the model goes on the GPU only once there is work }
+      if (k >= 0) and (H = nil) then
+        if pz_ai_open(PAnsiChar(ClipFile('clip_vision.mnn')), PZ_AI_OPENCL,
+          -1, 0, @H) <> 0 then
+        begin
+          FError := StrPas(pz_ai_error);
+          H := nil;
+          Break;
+        end;
+      while (k >= 0) and not Terminated and not PzGpuHeld do
       begin
         { embed outside any transaction, then write the batch in one short
           write transaction (see pzcaption: SQLITE_BUSY_SNAPSHOT) }
@@ -507,7 +520,7 @@ begin
           Inc(FAdded, nb);
         end;
       end;
-      if not Terminated then
+      if not Terminated and not PzGpuHeld then
         FWake.WaitFor(30000); // new thumbnails show up as they are made
     end;
     sqlite3_finalize(Ins);

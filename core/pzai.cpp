@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
@@ -2318,6 +2319,58 @@ extern "C" int pz_ai_caption(pz_ai* h, const pz_image* img, char* text, int max)
 
 /* ---------------- 3-D from photos (AnySplat) ---------------- */
 
+/* the free memory of the GPU MNN uses, in MB, from NVIDIA's NVML (loaded at
+ * run time); -1 when it cannot tell (no NVML: another vendor) */
+static long gpu_free_mb(void) {
+    typedef int (*init_t)(void);
+    typedef int (*handle_t)(unsigned, void**);
+    typedef int (*mem_t)(void*, unsigned long long*);
+    static void* lib = nullptr;
+    static bool tried = false;
+    static init_t init = nullptr;
+    static handle_t handle = nullptr;
+    static mem_t mem = nullptr;
+
+    if (!tried) {
+        tried = true;
+        lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+
+        if (lib) {
+            init = (init_t)dlsym(lib, "nvmlInit_v2");
+            handle = (handle_t)dlsym(lib, "nvmlDeviceGetHandleByIndex_v2");
+            mem = (mem_t)dlsym(lib, "nvmlDeviceGetMemoryInfo");
+
+            if (!init || !handle || !mem || init() != 0) {
+                mem = nullptr;
+            }
+        }
+    }
+
+    if (!mem) {
+        return -1;
+    }
+
+    /* PZ_AI_GPU picks the OpenCL device ("d" or "platform:d"); NVIDIA lists
+       its GPUs in the same order to both */
+    const char* g = getenv("PZ_AI_GPU");
+    const char* c = g ? strchr(g, ':') : nullptr;
+    unsigned idx = g && *g ? (unsigned)atoi(c ? c + 1 : g) : 0;
+    void* h = nullptr;
+    unsigned long long m[3] = {0, 0, 0}; /* total, free, used */
+
+    if (handle(idx, &h) != 0 || mem(h, m) != 0) {
+        return -1;
+    }
+
+    return (long)(m[1] >> 20);
+}
+
+/* the GPU has mb free (or cannot say) */
+static bool gpu_has_mb(long mb) {
+    long f = gpu_free_mb();
+    return f < 0 || f >= mb;
+}
+
 static bool all_finite(const float* v, size_t n) {
     for (size_t i = 0; i < n; i += 7) {
         if (!std::isfinite(v[i])) {
@@ -2382,102 +2435,19 @@ static int splat_backbone(pz_ai* h, const std::vector<float>& rgb, int V, int S,
     return 0;
 }
 
-extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
-                                const char* ply, const char* mesh, int res, pz_ai_progress cb, void* user,
-                                char* info, int infolen) {
-    const int S = 448;
-    const size_t P = (size_t)S * S;
-    g_err.clear();
-
-    if (info && infolen > 0) {
-        info[0] = 0;
-    }
-
-    if (n < 2 || n > 32 || !photos) {
-        return fail("3-D needs 2 to 32 photos");
-    }
-
-    /* each photo: its short side to 448, the centre square (AnySplat's
-     * process_image), as planar RGB in 0..1 */
-    std::vector<float> rgb((size_t)n * 3 * P);
-
-    for (int v = 0; v < n; v++) {
-        const pz_image* im = photos + v;
-
-        if (!im->px || im->w < 8 || im->h < 8) {
-            return fail("a photo is empty");
-        }
-
-        int w = im->w <= im->h ? S : (int)((long long)im->w * S / im->h);
-        int hh = im->w <= im->h ? (int)((long long)im->h * S / im->w) : S;
-        pz_image r = {0, 0, NULL};
-
-        if (pz_resize(im, w, hh, &r) != 0) {
-            return fail("out of memory");
-        }
-
-        int x0 = (w - S) / 2, y0 = (hh - S) / 2;
-        float* o = rgb.data() + (size_t)v * 3 * P;
-
-        for (int y = 0; y < S; y++) {
-            for (int x = 0; x < S; x++) {
-                uint32_t p = r.px[(size_t)(y + y0) * w + x + x0];
-                size_t k = (size_t)y * S + x;
-                o[k] = ((p >> 16) & 255) / 255.f;
-                o[P + k] = ((p >> 8) & 255) / 255.f;
-                o[2 * P + k] = (p & 255) / 255.f;
-            }
-        }
-
-        pz_free(&r);
-    }
-
-    /* the backbone: global attention over all views' tokens, so its memory
-       grows with the square of the count; the GPU holds 8 at 448 px (12 GB) */
-    int gmax = 8;
-    const char* gm = getenv("PZ_SPLAT_GPU_MAX");
-
-    if (gm && *gm) {
-        gmax = atoi(gm);
-    }
-
-    std::vector<float> pose, tok;
-    std::string be;
-    int rc = -1;
-
-    for (int pass = 0; pass < 2 && rc != 0; pass++) {
-        int dev = pass == 0 && n <= gmax ? device : PZ_AI_CPU;
-        pz_ai* h = nullptr;
-
-        if (pass == 1 && dev == PZ_AI_CPU && be == "cpu") {
-            break;    /* the CPU already failed */
-        }
-
-        if (pz_ai_open(backbone, dev, -1, 0, &h) != 0) {
-            return -1;
-        }
-
-        be = pz_ai_backend(h);
-        rc = splat_backbone(h, rgb, n, S, pose, tok);
-        pz_ai_close(h);
-    }
-
-    if (rc != 0) {
-        return -1;
-    }
-
-    if (cb && cb(user, 1, n + 2)) {
-        return 1;
-    }
-
-    /* the heads, one view at a time: depth, its confidence, the Gaussians */
-    std::vector<float> depth((size_t)n * P), conf((size_t)n * P), gs((size_t)n * PZ_SPLAT_FEAT * P);
+/* the heads, one view at a time: depth, its confidence, the Gaussians.
+ * 0, 1 when cancelled, -1 */
+static int splat_heads(const char* heads, int device, const std::vector<float>& rgb, const std::vector<float>& tok,
+                       int n, size_t P, std::vector<float>& depth, std::vector<float>& conf, std::vector<float>& gs,
+                       pz_ai_progress cb, void* user, std::string& be) {
     {
         pz_ai* h = nullptr;
 
         if (pz_ai_open(heads, device, -1, 0, &h) != 0) {
             return -1;
         }
+
+        be = pz_ai_backend(h);
 
         MNN::Tensor* ii = h->net->getSessionInput(h->sess, "image");
         MNN::Tensor* ti = h->net->getSessionInput(h->sess, "tokens");
@@ -2548,6 +2518,148 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
         pz_ai_close(h);
     }
 
+    return 0;
+}
+
+/* the depth maps look like depth: finite, and mostly positive (a GPU out of
+ * memory runs on and leaves garbage) */
+static bool depth_sane(const std::vector<float>& depth, const std::vector<float>& conf) {
+    size_t good = 0;
+
+    for (size_t i = 0; i < depth.size(); i += 3) {
+        if (!std::isfinite(depth[i]) || !std::isfinite(conf[i])) {
+            return false;
+        }
+
+        good += depth[i] > 0;
+    }
+
+    return good * 3 > depth.size() * 9 / 10;
+}
+
+extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
+                                const char* ply, const char* mesh, int res, pz_ai_progress cb, void* user,
+                                char* info, int infolen) {
+    const int S = 448;
+    const size_t P = (size_t)S * S;
+    g_err.clear();
+
+    if (info && infolen > 0) {
+        info[0] = 0;
+    }
+
+    if (n < 2 || n > 32 || !photos) {
+        return fail("3-D needs 2 to 32 photos");
+    }
+
+    /* each photo: its short side to 448, the centre square (AnySplat's
+     * process_image), as planar RGB in 0..1 */
+    std::vector<float> rgb((size_t)n * 3 * P);
+
+    for (int v = 0; v < n; v++) {
+        const pz_image* im = photos + v;
+
+        if (!im->px || im->w < 8 || im->h < 8) {
+            return fail("a photo is empty");
+        }
+
+        int w = im->w <= im->h ? S : (int)((long long)im->w * S / im->h);
+        int hh = im->w <= im->h ? (int)((long long)im->h * S / im->w) : S;
+        pz_image r = {0, 0, NULL};
+
+        if (pz_resize(im, w, hh, &r) != 0) {
+            return fail("out of memory");
+        }
+
+        int x0 = (w - S) / 2, y0 = (hh - S) / 2;
+        float* o = rgb.data() + (size_t)v * 3 * P;
+
+        for (int y = 0; y < S; y++) {
+            for (int x = 0; x < S; x++) {
+                uint32_t p = r.px[(size_t)(y + y0) * w + x + x0];
+                size_t k = (size_t)y * S + x;
+                o[k] = ((p >> 16) & 255) / 255.f;
+                o[P + k] = ((p >> 8) & 255) / 255.f;
+                o[2 * P + k] = (p & 255) / 255.f;
+            }
+        }
+
+        pz_free(&r);
+    }
+
+    /* the backbone: global attention over all views' tokens, so its memory
+       grows with the square of the count; the GPU holds 8 at 448 px (12 GB) */
+    int gmax = 8;
+    const char* gm = getenv("PZ_SPLAT_GPU_MAX");
+
+    if (gm && *gm) {
+        gmax = atoi(gm);
+    }
+
+    std::vector<float> pose, tok;
+    std::string be;
+    int rc = -1;
+
+    for (int pass = 0; pass < 2 && rc != 0; pass++) {
+        /* (measured on a 12 GB TITAN V: 7.2 GB and 0.37 GB a photo; a GPU
+           that runs out of memory mid-way gives garbage, not an error) */
+        int dev = PZ_AI_CPU;
+
+        if (pass == 0 && n <= gmax && device != PZ_AI_CPU) {
+            /* other work may be letting the GPU go (Pizzicato's indexers close
+               their models when asked): give it 15 s before the CPU */
+            for (int w = 0; w < 60 && !gpu_has_mb(7400 + 400L * n); w++) {
+                usleep(250000);
+            }
+
+            if (gpu_has_mb(7400 + 400L * n)) {
+                dev = device;
+            }
+        }
+        pz_ai* h = nullptr;
+
+        if (pass == 1 && dev == PZ_AI_CPU && be == "cpu") {
+            break;    /* the CPU already failed */
+        }
+
+        if (pz_ai_open(backbone, dev, -1, 0, &h) != 0) {
+            return -1;
+        }
+
+        be = pz_ai_backend(h);
+        rc = splat_backbone(h, rgb, n, S, pose, tok);
+        pz_ai_close(h);
+    }
+
+    if (rc != 0) {
+        return -1;
+    }
+
+    if (cb && cb(user, 1, n + 2)) {
+        return 1;
+    }
+
+    /* the heads; on the GPU only when it has the room, and again on the CPU
+       when what came back is not depth */
+    std::vector<float> depth((size_t)n * P), conf((size_t)n * P), gs((size_t)n * PZ_SPLAT_FEAT * P);
+    std::string hbe;
+    {
+        int hdev = device != PZ_AI_CPU && gpu_has_mb(2800) ? device : PZ_AI_CPU;
+        int e = splat_heads(heads, hdev, rgb, tok, n, P, depth, conf, gs, cb, user, hbe);
+
+        if (e == 0 && hbe != "cpu" && !depth_sane(depth, conf)) {
+            e = splat_heads(heads, PZ_AI_CPU, rgb, tok, n, P, depth, conf, gs, cb, user, hbe);
+        }
+
+        if (e != 0) {
+            return e;
+        }
+
+        if (!depth_sane(depth, conf)) {
+            return fail("the 3-D model gave no usable depth");
+        }
+    }
+
     int ng = 0, nv = 0, nf = 0;
 
     if (ply && *ply) {
@@ -2601,7 +2713,13 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
                     std::to_string(nf) + " triangles";
         }
 
-        snprintf(info, (size_t)infolen, "%d photos (%s): %s", n, be.c_str(), what.c_str());
+        std::string where = be == hbe ? be : be + " + " + hbe;
+
+        if (device != PZ_AI_CPU && where.find("cpu") != std::string::npos) {
+            where += ": the GPU was busy or too small";
+        }
+
+        snprintf(info, (size_t)infolen, "%d photos (%s): %s", n, where.c_str(), what.c_str());
     }
 
     return 0;

@@ -493,7 +493,9 @@ var
 
   function Stopped: Boolean;
   begin
-    Result := Terminated or (not FAuto and FWork.Cancelled);
+    { (automatic work also gives the GPU up to a 3-D model mid-way; what is
+      left is done the next time round) }
+    Result := Terminated or (not FAuto and FWork.Cancelled) or (FAuto and PzGpuHeld);
   end;
 
   { the groups so far, from their faces (removed ones as negative groups) }
@@ -553,6 +555,19 @@ begin
       -1, @Scan, nil);
     while not Terminated do
     begin
+      { the GPU wanted elsewhere (a 3-D model): the models off it until it is back }
+      if PzGpuHeld then
+      begin
+        if Det <> nil then
+          pz_ai_close(Det);
+        if Rec <> nil then
+          pz_ai_close(Rec);
+        Det := nil;
+        Rec := nil;
+        while PzGpuHeld and not Terminated do
+          Sleep(100);
+        Continue;
+      end;
       if FReload then
         LoadGroups;
       { manual mode: nothing to do until asked }
@@ -702,7 +717,7 @@ begin
       end;
       FJobTotal := 0;
       FJobDone := 0;
-      if FAuto and not Terminated then
+      if FAuto and not Terminated and not PzGpuHeld then
         FWake.WaitFor(60000);
     end;
     sqlite3_finalize(Ins);

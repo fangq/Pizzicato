@@ -92,6 +92,11 @@ function PzAIRun(K: TPzAIKind; var Img: Tpz_image; Cancel: PInteger = nil;
   Progress: TPzAIProgressEvent = nil): Integer;
 procedure PzAICloseThread;
 function PzAILastError: string;
+{ A job that needs the whole GPU (a 3-D model) holds it: the background
+  work (the AI worker, the indexers) closes its models while it is held
+  and opens them again after. Nested holds count. }
+procedure PzGpuHold(On: Boolean);
+function PzGpuHeld: Boolean;
 { Img := Img + Amount * (Other - Img), per channel; same size }
 procedure PzMix(var Img: Tpz_image; const Other: Tpz_image; Amount: Double);
 { the chain's AI denoise step (pzdenoise=1,<amount>,<hq>;, always first) }
@@ -343,6 +348,22 @@ begin
     Why := Format('The model %s is not installed in %s.' + LineEnding +
       'Download it with AI Models... (top bar).', [FACE_DET_FILE, PzAIModelDir]);
   Result := Why = '';
+end;
+
+var
+  GpuHold: LongInt = 0;
+
+procedure PzGpuHold(On: Boolean);
+begin
+  if On then
+    InterLockedIncrement(GpuHold)
+  else if InterLockedDecrement(GpuHold) < 0 then
+    InterLockedExchange(GpuHold, 0);
+end;
+
+function PzGpuHeld: Boolean;
+begin
+  Result := GpuHold > 0;
 end;
 
 function PzAILastError: string;
@@ -1023,6 +1044,14 @@ var
 begin
   while not Terminated do
   begin
+    { the GPU wanted elsewhere: the models off it until it is back }
+    if PzGpuHeld then
+    begin
+      PzAICloseThread;
+      while PzGpuHeld and not Terminated do
+        Sleep(100);
+      Continue;
+    end;
     J := nil;
     FLock.Enter;
     if FQueue.Count > 0 then

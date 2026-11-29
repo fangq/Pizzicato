@@ -209,7 +209,9 @@ var
 
   function Stopped: Boolean;
   begin
-    Result := Terminated or (not FAuto and FWork.Cancelled);
+    { (automatic work also gives the GPU up to a 3-D model mid-way; what is
+      left is done the next time round) }
+    Result := Terminated or (not FAuto and FWork.Cancelled) or (FAuto and PzGpuHeld);
   end;
 
 begin
@@ -244,6 +246,16 @@ begin
     sqlite3_prepare_v2(DB, 'SELECT data FROM thumbs WHERE id=?', -1, @Get, nil);
     while not Terminated do
     begin
+      { the GPU wanted elsewhere (a 3-D model): the model off it until it is back }
+      if PzGpuHeld then
+      begin
+        if H <> nil then
+          pz_ai_close(H);
+        H := nil;
+        while PzGpuHeld and not Terminated do
+          Sleep(100);
+        Continue;
+      end;
       { manual mode: nothing to do until asked }
       All := True;
       Want := nil;
@@ -351,7 +363,7 @@ begin
       end;
       FJobTotal := 0;
       FJobDone := 0;
-      if FAuto and not Terminated then
+      if FAuto and not Terminated and not PzGpuHeld then
         FWake.WaitFor(30000); // new thumbnails show up as they are made
     end;
   finally

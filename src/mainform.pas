@@ -5326,6 +5326,14 @@ begin
     if Ply then
       T.OutPly := ChangeFileExt(Base, '.ply');
     FSplatBusy := True;
+    { the GPU to the 3-D model: the background work lets it go meanwhile }
+    PzGpuHold(True);
+    if ClipIdx <> nil then
+      ClipIdx.Kick;
+    if FaceIdx <> nil then
+      FaceIdx.Kick;
+    if CapIdx <> nil then
+      CapIdx.Kick;
     T.Start;
     Status.SimpleText := Format('Making a 3-D model from %d photos …', [L.Count]);
   finally
@@ -5341,6 +5349,13 @@ var
 begin
   S := TSplatThread(T);
   FSplatBusy := False;
+  PzGpuHold(False);
+  if ClipIdx <> nil then
+    ClipIdx.Kick;
+  if FaceIdx <> nil then
+    FaceIdx.Kick;
+  if CapIdx <> nil then
+    CapIdx.Kick;
   if S.RC <> 0 then
   begin
     Status.SimpleText := '3-D model failed';
