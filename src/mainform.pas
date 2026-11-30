@@ -5304,7 +5304,7 @@ begin
       CbV := TCheckBox.Create(F);
       CbV.Parent := F;
       CbV.SetBounds(14, 266, 436, 24);
-      CbV.Caption := 'Also save the distance volume (.bnii, JNIfTI)';
+      CbV.Caption := 'Also save the distance volume and its weights (.bnii, JNIfTI)';
       CbV.Checked := False;
       B1 := TButton.Create(F);
       B1.Parent := F;

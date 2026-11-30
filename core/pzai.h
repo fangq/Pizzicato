@@ -124,7 +124,8 @@ int  pz_ai_caption(pz_ai* h, const pz_image* img, char* text, int max);
  * the scene (0: automatic, around the subject at the depth maps' detail);
  * smooth: rounds of smoothing on the mesh (0 none, 10 light, 30 strong;
  * floating bits are dropped either way, pz_mesh_clean); volume (NULL:
- * none): the fused distance field as JNIfTI (.bnii / .jnii, pz_splat_mesh).
+ * none): the fused distance field as JNIfTI (.bnii / .jnii), its weights
+ * in a second file, name_weight.bnii (pz_splat_mesh).
  * cb gets (done, n + 2). info (may be NULL) gets a one-line summary.
  * 0, 1 when cancelled, negative on error. */
 int  pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
