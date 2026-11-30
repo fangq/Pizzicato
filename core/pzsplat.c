@@ -398,8 +398,8 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
         goto done;
     }
 
-    if (res < 16) {
-        res = 256;
+    if (res > 0 && res < 16) {
+        res = 16;
     }
 
     pz_splat_cameras(V, S, pose, w2c, kk);
@@ -481,7 +481,84 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
         }
     }
 
-    cell = fmaxf(hi[0] - lo[0], fmaxf(hi[1] - lo[1], hi[2] - lo[2])) / res;
+    if (res > 0) {
+        cell = fmaxf(hi[0] - lo[0], fmaxf(hi[1] - lo[1], hi[2] - lo[2])) / res;
+    } else {
+        /* automatic: around the subject -- the point the cameras look at
+         * (nearest to all their optical axes), as far out as a view at the
+         * median distance sees -- with cells the size of a depth pixel there */
+        double A[9] = {0}, bb[3] = {0}, det;
+        float f[3], zs[64], fs[64];
+        int nz0 = 0;
+
+        for (v = 0; v < V; v++) {
+            const float* m = w2c + 12 * v;
+            float c[3], dir[3] = {m[8], m[9], m[10]};
+            int r, q;
+
+            unproject(m, kk + 4 * v, (int)kk[4 * v + 2], (int)kk[4 * v + 3], 0, c); /* the centre */
+
+            for (r = 0; r < 3; r++) {
+                for (q = 0; q < 3; q++) {
+                    double e = (r == q) - dir[r] * dir[q];
+                    A[3 * r + q] += e;
+                    bb[r] += e * c[q];
+                }
+            }
+        }
+
+        det = A[0] * (A[4] * A[8] - A[5] * A[7]) - A[1] * (A[3] * A[8] - A[5] * A[6]) + A[2] * (A[3] * A[7] - A[4] * A[6]);
+
+        if (fabs(det) > 1e-6 * V * V * V) {
+            double inv[9] = {A[4]* A[8] - A[5]* A[7], A[2]* A[7] - A[1]* A[8], A[1]* A[5] - A[2]* A[4],
+                             A[5]* A[6] - A[3]* A[8], A[0]* A[8] - A[2]* A[6], A[2]* A[3] - A[0]* A[5],
+                             A[3]* A[7] - A[4]* A[6], A[1]* A[6] - A[0]* A[7], A[0]* A[4] - A[1]* A[3]
+                            };
+
+            for (d = 0; d < 3; d++) {
+                f[d] = (float)((inv[3 * d] * bb[0] + inv[3 * d + 1] * bb[1] + inv[3 * d + 2] * bb[2]) / det);
+            }
+        } else { /* the cameras side by side: the middle of the scene */
+            for (d = 0; d < 3; d++) {
+                f[d] = 0.5f * (lo[d] + hi[d]);
+            }
+        }
+
+        for (v = 0; v < V && nz0 < 64; v++) {
+            const float* m = w2c + 12 * v;
+            float z = m[8] * f[0] + m[9] * f[1] + m[10] * f[2] + m[11];
+
+            if (z > 0) {
+                zs[nz0] = z * (S / 2.0f) / fminf(kk[4 * v], kk[4 * v + 1]); /* half the view there */
+                fs[nz0++] = z / fmaxf(kk[4 * v], kk[4 * v + 1]);          /* a pixel there */
+            }
+        }
+
+        if (nz0 > 0) {
+            float r = quantile(zs, nz0, 1, 0.5f);
+
+            cell = quantile(fs, nz0, 1, 0.5f);
+
+            for (d = 0; d < 3; d++) {
+                lo[d] = fmaxf(lo[d], f[d] - r);
+                hi[d] = fminf(hi[d], f[d] + r);
+
+                if (hi[d] <= lo[d]) { /* no trusted points there: give up the focus */
+                    nz0 = 0;
+                }
+            }
+        }
+
+        if (nz0 == 0) {
+            cell = fmaxf(hi[0] - lo[0], fmaxf(hi[1] - lo[1], hi[2] - lo[2])) / 256;
+        }
+
+        /* at most 48 million lattice points (about 1 GB) */
+        while (((double)(hi[0] - lo[0]) / cell + 1) * ((hi[1] - lo[1]) / cell + 1) * ((hi[2] - lo[2]) / cell + 1) > 48e6) {
+            cell *= 1.1f;
+        }
+    }
+
     nx = (int)ceilf((hi[0] - lo[0]) / cell) + 1;
     ny = (int)ceilf((hi[1] - lo[1]) / cell) + 1;
     nz = (int)ceilf((hi[2] - lo[2]) / cell) + 1;

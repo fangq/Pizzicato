@@ -58,7 +58,8 @@ typedef struct {
 } pz_mesh;
 
 /* a surface: the depth maps fused into a truncated signed distance field on
- * a grid `res` cells along the scene's longest side (256), confidences below
+ * a grid `res` cells along the scene's longest side (0: automatic -- around
+ * the point the cameras look at, cells a depth pixel there), confidences below
  * each view's `keep` quantile dropped (0.3: the least sure 30%), then
  * marching tetrahedra. images: the views, [V, 3, S, S] RGB in 0..1, for the
  * vertex colours. 0 or -1. */
