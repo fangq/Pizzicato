@@ -64,7 +64,7 @@ typedef struct {
  * marching tetrahedra. images: the views, [V, 3, S, S] RGB in 0..1, for the
  * vertex colours. volume (NULL: none): the distance field also saved as
  * JNIfTI, .jnii text or else .bnii binary: `volume` the signed distance
- * (float, NaN unseen), and `volume` with _weight before the extension the
+ * (float; unseen voxels +truncation, like empty space), and `volume` with _weight before the extension the
  * photos seeing each voxel (uint8); both with the Affine to the mesh's
  * coordinates. 0 or -1. */
 int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const float* conf, const float* images,
