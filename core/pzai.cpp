@@ -2537,6 +2537,12 @@ static bool depth_sane(const std::vector<float>& depth, const std::vector<float>
     return good * 3 > depth.size() * 9 / 10;
 }
 
+static double splat_now() {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
 extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
                                 const char* ply, const char* mesh, int res, pz_ai_progress cb, void* user,
                                 char* info, int infolen) {
@@ -2622,12 +2628,21 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
             break;    /* the CPU already failed */
         }
 
+        double t0 = splat_now();
+
         if (pz_ai_open(backbone, dev, -1, 0, &h) != 0) {
             return -1;
         }
 
         be = pz_ai_backend(h);
+        double t1 = splat_now();
         rc = splat_backbone(h, rgb, n, S, pose, tok);
+
+        if (getenv("PZ_AI_VERBOSE")) {
+            fprintf(stderr, "[splat] backbone on %s: open %.1f s, run %.1f s%s%s\n", be.c_str(), t1 - t0,
+                    splat_now() - t1, rc ? ": " : "", rc ? g_err.c_str() : "");
+        }
+
         pz_ai_close(h);
     }
 
