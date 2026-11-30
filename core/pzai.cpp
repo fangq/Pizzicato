@@ -2544,7 +2544,8 @@ static double splat_now() {
 }
 
 extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
-                                const char* ply, const char* mesh, int res, int smooth, pz_ai_progress cb, void* user,
+                                const char* ply, const char* mesh, const char* volume, int res, int smooth,
+                                pz_ai_progress cb, void* user,
                                 char* info, int infolen) {
     const int S = 448;
     const size_t P = (size_t)S * S;
@@ -2708,14 +2709,18 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
         }
     }
 
-    if (mesh && *mesh) {
+    if ((mesh && *mesh) || (volume && *volume)) {
         pz_mesh m;
-        size_t L = strlen(mesh);
+        size_t L = mesh ? strlen(mesh) : 0;
         int bin = L > 5 && !strcmp(mesh + L - 5, ".bmsh");
 
-        if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, &m) != 0) {
-            return fail("cannot build the mesh");
+        if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, volume, &m) != 0) {
+            return fail(volume && *volume ? "cannot build the mesh or write the volume" : "cannot build the mesh");
         }
+
+        if (!mesh || !*mesh) {
+            pz_mesh_free(&m);
+        } else {
 
         if (pz_mesh_clean(&m, 0.02f, smooth) != 0) {
             pz_mesh_free(&m);
@@ -2729,6 +2734,7 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
 
         if (e != 0) {
             return fail(std::string("cannot write ") + mesh);
+        }
         }
     }
 
@@ -2746,6 +2752,10 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
         if (mesh && *mesh) {
             what += (what.empty() ? "" : ", ") + std::string("a mesh of ") + std::to_string(nv) + " vertices and " +
                     std::to_string(nf) + " triangles";
+        }
+
+        if (volume && *volume) {
+            what += (what.empty() ? "" : ", ") + std::string("a distance volume");
         }
 
         std::string where = be == hbe ? be : be + " + " + hbe;

@@ -5121,7 +5121,7 @@ type
     Paths: TStringList;
     Filters: array of string;
     Rotates: array of Integer;
-    OutMesh, OutPly: string;
+    OutMesh, OutPly, OutVol: string;
     Smooth: Integer;
     RC, Step, Steps: Integer;
     Info, Err: string;
@@ -5177,7 +5177,8 @@ begin
     RC := pz_ai_splat_make(PAnsiChar(PzAIModelDir + '/' + SPLAT_BACKBONE_FILE),
       PAnsiChar(PzAIModelDir + '/' + SPLAT_HEADS_FILE),
       IfThen(GetEnvironmentVariable('PZ_AI_DEVICE') = 'cpu', PZ_AI_CPU, PZ_AI_OPENCL),
-      @Img[0], n, PAnsiChar(Pointer(OutPly)), PAnsiChar(Pointer(OutMesh)), 0, Smooth,
+      @Img[0], n, PAnsiChar(Pointer(OutPly)), PAnsiChar(Pointer(OutMesh)),
+      PAnsiChar(Pointer(OutVol)), 0, Smooth,
       @SplatProgress, Self, @Buf[0], SizeOf(Buf));
     Info := StrPas(PAnsiChar(@Buf[0]));
     if RC <> 0 then
@@ -5224,14 +5225,14 @@ var
   F: TForm;
   Lbl: TLabel;
   R, RS: TRadioGroup;
-  Cb: TCheckBox;
+  Cb, CbV: TCheckBox;
   B1, B2: TButton;
   SD: TSaveDialog;
   T: TSplatThread;
   i: Integer;
   Names: TStringList;
   Base, Ext: string;
-  Ply: Boolean;
+  Ply, Vol: Boolean;
   Sm: Integer;
 begin
   if FSplatBusy then
@@ -5300,6 +5301,11 @@ begin
       Cb.SetBounds(14, 240, 436, 24);
       Cb.Caption := 'Also save the 3-D Gaussians (.ply for splat viewers)';
       Cb.Checked := False;
+      CbV := TCheckBox.Create(F);
+      CbV.Parent := F;
+      CbV.SetBounds(14, 266, 436, 24);
+      CbV.Caption := 'Also save the distance volume (.bnii, JNIfTI)';
+      CbV.Checked := False;
       B1 := TButton.Create(F);
       B1.Parent := F;
       B1.SetBounds(270, 314, 84, 30);
@@ -5316,6 +5322,7 @@ begin
         Exit;
       Ext := IfThen(R.ItemIndex = 0, '.bmsh', '.jmsh');
       Ply := Cb.Checked;
+      Vol := CbV.Checked;
       Sm := IfThen(RS.ItemIndex = 0, 0, IfThen(RS.ItemIndex = 1, 10, 30));
     finally
       F.Free;
@@ -5358,6 +5365,8 @@ begin
     T.Smooth := Sm;
     if Ply then
       T.OutPly := ChangeFileExt(Base, '.ply');
+    if Vol then
+      T.OutVol := ChangeFileExt(Base, '.bnii');
     FSplatBusy := True;
     { the GPU to the 3-D model: the background work lets it go meanwhile }
     PzGpuHold(True);

@@ -62,6 +62,9 @@ static void unproject(const float* m, const float* k, int u, int v, float d, flo
     out[2] = m[2] * c[0] + m[6] * c[1] + m[10] * c[2];
 }
 
+static int save_jnifti(const char* path, const float* tsdf, int nx, int ny, int nz, float cell, float trunc,
+                       const double affine[12]);
+
 /* ---------------- Gaussians ---------------- */
 
 typedef struct {
@@ -381,7 +384,7 @@ static int ev_push(evlist* l, const evert* e) {
 }
 
 int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const float* conf, const float* images,
-                  int res, float keep, pz_mesh* out) {
+                  int res, float keep, const char* volume, pz_mesh* out) {
     const size_t P = (size_t)S * S;
     float* w2c = (float*)malloc(sizeof(float) * 12 * V);
     float* kk = (float*)malloc(sizeof(float) * 4 * V);
@@ -566,6 +569,11 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
        more): a narrower band leaves each view its own sheet of surface */
     trunc = 10 * cell;
     NP = (size_t)nx * ny * nz;
+
+    if (getenv("PZ_AI_VERBOSE")) {
+        fprintf(stderr, "[splat] TSDF grid %d x %d x %d, cell %.5f, box %.3f..%.3f %.3f..%.3f %.3f..%.3f\n", nx, ny, nz, cell,
+                lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
+    }
     tsdf = (float*)malloc(sizeof(float) * 2 * NP); /* value, weight */
     col = (float*)malloc(sizeof(float) * 3 * NP);
 
@@ -644,6 +652,16 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
                     col[3 * g + d] = cw > 0 ? c[d] / cw : 0.5f;
                 }
             }
+        }
+    }
+
+    if (volume && *volume) {
+        /* voxel (i, j, k) at lo + cell (i, j, k), shown z up like the mesh:
+           (x, z, -y) */
+        double af[12] = {cell, 0, 0, lo[0], 0, 0, cell, lo[2], 0, -cell, 0, -lo[1]};
+
+        if (save_jnifti(volume, tsdf, nx, ny, nz, cell, trunc, af) != 0) {
+            goto done;
         }
     }
 
@@ -991,10 +1009,58 @@ static void j_close(jw* w) {
     fputc('}', w->f);
 }
 
+/* a list of integers / numbers */
+static void j_ints(jw* w, const int64_t* v, int n) {
+    int i;
+
+    fputc('[', w->f);
+
+    for (i = 0; i < n; i++) {
+        if (w->bin) {
+            bj_int(w->f, v[i]);
+        } else {
+            fprintf(w->f, "%s%lld", i ? "," : "", (long long)v[i]);
+        }
+    }
+
+    fputc(']', w->f);
+}
+
+static void j_num(jw* w, double v) {
+    if (w->bin) {
+        fputc('D', w->f);
+        fwrite(&v, 8, 1, w->f);
+    } else {
+        fprintf(w->f, "%.9g", v);
+    }
+}
+
+static void j_nums(jw* w, const double* v, int n) {
+    int i;
+
+    fputc('[', w->f);
+
+    for (i = 0; i < n; i++) {
+        if (!w->bin && i) {
+            fputc(',', w->f);
+        }
+
+        j_num(w, v[i]);
+    }
+
+    fputc(']', w->f);
+}
+
 /* a JData annotated array: zlib-compressed, base64 in text */
-static int j_array(jw* w, const void* data, size_t nbytes, const char* type, int64_t rows, int64_t cols) {
+static int j_arrayn(jw* w, const void* data, size_t nbytes, const char* type, int nd, const int64_t* dims) {
     uLongf zn = compressBound((uLong)nbytes);
     uint8_t* z = (uint8_t*)malloc(zn);
+    int64_t n = 1;
+    int i;
+
+    for (i = 0; i < nd; i++) {
+        n *= dims[i];
+    }
 
     if (!z || compress2(z, &zn, (const Bytef*)data, (uLong)nbytes, 1) != Z_OK) {
         free(z);
@@ -1005,15 +1071,7 @@ static int j_array(jw* w, const void* data, size_t nbytes, const char* type, int
     j_key(w, "_ArrayType_", 1);
     j_str(w, type);
     j_key(w, "_ArraySize_", 0);
-
-    if (w->bin) {
-        fputc('[', w->f);
-        bj_int(w->f, rows);
-        bj_int(w->f, cols);
-        fputc(']', w->f);
-    } else {
-        fprintf(w->f, "[%lld,%lld]", (long long)rows, (long long)cols);
-    }
+    j_ints(w, dims, nd);
 
     j_key(w, "_ArrayZipType_", 0);
     j_str(w, "zlib");
@@ -1022,10 +1080,10 @@ static int j_array(jw* w, const void* data, size_t nbytes, const char* type, int
     if (w->bin) {
         fputc('[', w->f);
         bj_int(w->f, 1);
-        bj_int(w->f, rows * cols);
+        bj_int(w->f, n);
         fputc(']', w->f);
     } else {
-        fprintf(w->f, "[1,%lld]", (long long)(rows * cols));
+        fprintf(w->f, "[1,%lld]", (long long)n);
     }
 
     j_key(w, "_ArrayZipData_", 0);
@@ -1044,6 +1102,120 @@ static int j_array(jw* w, const void* data, size_t nbytes, const char* type, int
     j_close(w);
     free(z);
     return 0;
+}
+
+static int j_array(jw* w, const void* data, size_t nbytes, const char* type, int64_t rows, int64_t cols) {
+    int64_t d[2] = {rows, cols};
+
+    return j_arrayn(w, data, nbytes, type, 2, d);
+}
+
+/* JNIfTI (neurojson.org/jnifti): the fused distance volume and its weights;
+ * vol: the lattice's (value, weight) pairs, x fastest; affine: voxel (i, j,
+ * k) to the mesh's coordinates */
+static int save_jnifti(const char* path, const float* tsdf, int nx, int ny, int nz, float cell, float trunc,
+                       const double affine[12]) {
+    size_t N = (size_t)nx * ny * nz, x, y, z;
+    float* d = (float*)malloc(sizeof(float) * N);
+    uint8_t* wt = (uint8_t*)malloc(N);
+    size_t L = strlen(path);
+    jw w;
+    int rc = 0, k, pass;
+
+    if (!d || !wt) {
+        free(d);
+        free(wt);
+        return -1;
+    }
+
+    /* row-major [nx, ny, nz] (JData's order), the distance in model units */
+    for (z = 0; z < (size_t)nz; z++) {
+        for (y = 0; y < (size_t)ny; y++) {
+            for (x = 0; x < (size_t)nx; x++) {
+                size_t g = (z * ny + y) * nx + x, o = (x * ny + y) * nz + z;
+                float wv = tsdf[2 * g + 1];
+
+                d[o] = wv > 0 ? tsdf[2 * g] * trunc : NAN;
+                wt[o] = (uint8_t)(wv > 255 ? 255 : wv);
+            }
+        }
+    }
+
+    w.f = fopen(path, "wb");
+    w.bin = !(L > 5 && !strcmp(path + L - 5, ".jnii"));
+
+    if (!w.f) {
+        free(d);
+        free(wt);
+        return -1;
+    }
+
+    j_open(&w);
+    j_key(&w, "_DataInfo_", 1);
+    j_open(&w);
+    j_key(&w, "JNIfTIVersion", 1);
+    j_str(&w, "0.5");
+    j_key(&w, "Comment", 0);
+    j_str(&w, "generated by Pizzicato: AnySplat depth maps fused into a truncated signed distance "
+          "field (positive in front of the surface, negative behind, NaN where no photo looked; "
+          "|d| is at most the truncation); the weight is the number of photos");
+    j_close(&w);
+
+    for (pass = 0; pass < 2; pass++) {
+        int64_t dim[3] = {nx, ny, nz};
+        double vs[3] = {cell, cell, cell}, row[4];
+
+        j_key(&w, pass ? "NIFTIHeader(weight)" : "NIFTIHeader", 0);
+        j_open(&w);
+        j_key(&w, "Dim", 1);
+        j_ints(&w, dim, 3);
+        j_key(&w, "DataType", 0);
+        j_str(&w, pass ? "uint8" : "single");
+        j_key(&w, "BitDepth", 0);
+        j_num(&w, pass ? 8 : 32);
+        j_key(&w, "VoxelSize", 0);
+        j_nums(&w, vs, 3);
+        j_key(&w, "ScaleSlope", 0);
+        j_num(&w, 1);
+        j_key(&w, "ScaleOffset", 0);
+        j_num(&w, 0);
+        j_key(&w, "Description", 0);
+        j_str(&w, pass ? "photos seeing each voxel" : "truncated signed distance, model units");
+        j_key(&w, "Name", 0);
+        j_str(&w, pass ? "weight" : "tsdf");
+        j_key(&w, "QForm", 0);
+        j_num(&w, 0);
+        j_key(&w, "SForm", 0);
+        j_num(&w, 2);
+        j_key(&w, "Affine", 0);
+        fputc('[', w.f);
+
+        for (k = 0; k < 3; k++) {
+            memcpy(row, affine + 4 * k, sizeof(row));
+
+            if (!w.bin && k) {
+                fputc(',', w.f);
+            }
+
+            j_nums(&w, row, 4);
+        }
+
+        fputc(']', w.f);
+
+        if (!pass) {
+            j_key(&w, "Truncation", 0);
+            j_num(&w, trunc);
+        }
+
+        j_close(&w);
+        j_key(&w, pass ? "NIFTIData(weight)" : "NIFTIData", 0);
+        rc |= pass ? j_arrayn(&w, wt, N, "uint8", 3, dim) : j_arrayn(&w, d, sizeof(float) * N, "single", 3, dim);
+    }
+
+    j_close(&w);
+    free(d);
+    free(wt);
+    return (fclose(w.f) == 0 && rc == 0) ? 0 : -1;
 }
 
 int pz_mesh_save_jmesh(const pz_mesh* m, const char* path, int binary) {
