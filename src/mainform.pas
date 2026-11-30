@@ -5119,6 +5119,8 @@ end;
 type
   TSplatThread = class(TThread)
     Paths: TStringList;
+    Filters: array of string;
+    Rotates: array of Integer;
     OutMesh, OutPly: string;
     RC, Step, Steps: Integer;
     Info, Err: string;
@@ -5143,23 +5145,31 @@ procedure TSplatThread.Execute;
 var
   Img: array of Tpz_image;
   Meta: Tpz_meta;
-  i, n: Integer;
+  i, n, Sz: Integer;
+  Chain: TPzChain;
   Buf: array[0..255] of AnsiChar;
 begin
   RC := -1;
   SetLength(Img, Paths.Count);
   n := 0;
   try
-    { the photos upright at up to 1024 px: the network sees 448 }
+    { the photos upright as edited -- lens correction, straightening, crop,
+      rotation; not the colour edits -- at up to 1024 px (more before a crop,
+      so a crop keeps 1024): the network sees the centre 448 x 448 }
     for i := 0 to Paths.Count - 1 do
     begin
+      Chain := ParseChain(Filters[i]);
+      Sz := Min(4096, Ceil(1024 / ChainZoomFactor(Chain)));
       PzInit(Img[n]);
-      if pz_load(PAnsiChar(Paths[i]), 1024, 1024, 0, @Img[n], @Meta) <> 0 then
+      if pz_load(PAnsiChar(Paths[i]), Sz, Sz, 0, @Img[n], @Meta) <> 0 then
       begin
         Err := 'cannot read ' + ExtractFileName(Paths[i]);
         Exit;
       end;
       Inc(n);
+      RenderGeometry(Img[n - 1], Chain);
+      if Rotates[i] <> 0 then
+        pz_rotate90(@Img[n - 1], Rotates[i]);
     end;
     Steps := n + 2;
     Buf[0] := #0;
@@ -5252,38 +5262,40 @@ begin
     try
       F.Caption := Format('3-D model from %d photos', [L.Count]);
       F.Width := 460;
-      F.Height := 330;
+      F.Height := 360;
       F.Position := poOwnerFormCenter;
       Lbl := TLabel.Create(F);
       Lbl.Parent := F;
-      Lbl.SetBounds(12, 10, 436, 104);
+      Lbl.SetBounds(12, 10, 436, 134);
       Lbl.WordWrap := True;
       Lbl.AutoSize := False;
-      Lbl.Caption := 'The photos are cropped to their centre square and seen at ' +
-        '448 x 448 pixels (what the model was trained at); edits are not applied. ' +
+      Lbl.Caption := 'The photos are used as cropped, straightened and rotated in ' +
+        'Pizzicato (colour edits are not applied), then cut to their centre square ' +
+        'and seen at 448 x 448 pixels (what the model was trained at): crop each ' +
+        'photo to a square around the subject for the most detail. ' +
         'Up to 8 photos run on the GPU, more on the CPU (slower). The first run ' +
         'takes about 20 seconds to set up.';
       R := TRadioGroup.Create(F);
       R.Parent := F;
-      R.SetBounds(10, 120, 440, 80);
+      R.SetBounds(10, 150, 440, 80);
       R.Caption := 'Mesh (JMesh)';
       R.Items.Add('Binary (.bmsh, smaller)');
       R.Items.Add('Text JSON (.jmsh)');
       R.ItemIndex := 0;
       Cb := TCheckBox.Create(F);
       Cb.Parent := F;
-      Cb.SetBounds(14, 210, 436, 24);
+      Cb.SetBounds(14, 240, 436, 24);
       Cb.Caption := 'Also save the 3-D Gaussians (.ply for splat viewers)';
       Cb.Checked := False;
       B1 := TButton.Create(F);
       B1.Parent := F;
-      B1.SetBounds(270, 284, 84, 30);
+      B1.SetBounds(270, 314, 84, 30);
       B1.Caption := 'Save As…';
       B1.ModalResult := mrOk;
       B1.Default := True;
       B2 := TButton.Create(F);
       B2.Parent := F;
-      B2.SetBounds(364, 284, 84, 30);
+      B2.SetBounds(364, 314, 84, 30);
       B2.Caption := 'Cancel';
       B2.ModalResult := mrCancel;
       B2.Cancel := True;
@@ -5320,8 +5332,14 @@ begin
     T := TSplatThread.Create(True);
     T.FreeOnTerminate := True;
     T.Paths := TStringList.Create;
+    SetLength(T.Filters, L.Count);
+    SetLength(T.Rotates, L.Count);
     for i := 0 to L.Count - 1 do
+    begin
       T.Paths.Add(TPzPhoto(L[i]).Path);
+      T.Filters[i] := TPzPhoto(L[i]).Filters;
+      T.Rotates[i] := TPzPhoto(L[i]).Rotate;
+    end;
     T.OutMesh := Base;
     if Ply then
       T.OutPly := ChangeFileExt(Base, '.ply');
