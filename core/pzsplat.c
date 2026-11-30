@@ -62,8 +62,8 @@ static void unproject(const float* m, const float* k, int u, int v, float d, flo
     out[2] = m[2] * c[0] + m[6] * c[1] + m[10] * c[2];
 }
 
-static int save_jnifti(const char* path, const float* tsdf, int nx, int ny, int nz, float cell, float trunc,
-                       const double affine[12]);
+static int save_jnifti(const char* path, const float* val, const uint8_t* wgt, int nx, int ny, int nz, float cell,
+                       float trunc, const double affine[12]);
 
 /* ---------------- Gaussians ---------------- */
 
@@ -389,7 +389,8 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
     float* w2c = (float*)malloc(sizeof(float) * 12 * V);
     float* kk = (float*)malloc(sizeof(float) * 4 * V);
     uint8_t* ok = (uint8_t*)malloc((size_t)V * P);
-    float lo[3], hi[3], cell, trunc, *tsdf = NULL, *col = NULL;
+    float lo[3], hi[3], cell, trunc, *val = NULL;
+    uint8_t* wgt = NULL, *col = NULL; /* 8 bytes a lattice point in all */
     int nx, ny, nz, z, d, v, rc = -1;
     size_t NP, i;
     evlist* lists = NULL;
@@ -488,8 +489,9 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
         cell = fmaxf(hi[0] - lo[0], fmaxf(hi[1] - lo[1], hi[2] - lo[2])) / res;
     } else {
         /* automatic: around the subject -- the point the cameras look at
-         * (nearest to all their optical axes), as far out as a view at the
-         * median distance sees -- with cells the size of a depth pixel there */
+         * (nearest to all their optical axes), as far out as the widest view
+         * sees there -- with cells the size of a depth pixel there (a
+         * median view's) */
         double A[9] = {0}, bb[3] = {0}, det;
         float f[3], zs[64], fs[64];
         int nz0 = 0;
@@ -538,7 +540,7 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
         }
 
         if (nz0 > 0) {
-            float r = quantile(zs, nz0, 1, 0.5f);
+            float r = quantile(zs, nz0, 1, 1.0f); /* the widest view: what any photo sees there */
 
             cell = quantile(fs, nz0, 1, 0.5f);
 
@@ -556,8 +558,8 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
             cell = fmaxf(hi[0] - lo[0], fmaxf(hi[1] - lo[1], hi[2] - lo[2])) / 256;
         }
 
-        /* at most 48 million lattice points (about 1 GB) */
-        while (((double)(hi[0] - lo[0]) / cell + 1) * ((hi[1] - lo[1]) / cell + 1) * ((hi[2] - lo[2]) / cell + 1) > 48e6) {
+        /* at most 100 million lattice points (800 MB) */
+        while (((double)(hi[0] - lo[0]) / cell + 1) * ((hi[1] - lo[1]) / cell + 1) * ((hi[2] - lo[2]) / cell + 1) > 100e6) {
             cell *= 1.1f;
         }
     }
@@ -574,10 +576,11 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
         fprintf(stderr, "[splat] TSDF grid %d x %d x %d, cell %.5f, box %.3f..%.3f %.3f..%.3f %.3f..%.3f\n", nx, ny, nz, cell,
                 lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
     }
-    tsdf = (float*)malloc(sizeof(float) * 2 * NP); /* value, weight */
-    col = (float*)malloc(sizeof(float) * 3 * NP);
+    val = (float*)malloc(sizeof(float) * NP);
+    wgt = (uint8_t*)malloc(NP);
+    col = (uint8_t*)malloc(3 * NP);
 
-    if (!tsdf || !col) {
+    if (!val || !wgt || !col) {
         goto done;
     }
 
@@ -639,17 +642,19 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
                     }
                 }
 
-                tsdf[2 * g] = sw > 0 ? sd / sw : 1.0f;
+                val[g] = sw > 0 ? sd / sw : 1.0f;
 
                 /* a surface only where two views put one (of three or more):
                    one view's stray depth makes the floating bits */
-                if (V >= 3 && nearv < 2 && tsdf[2 * g] < 0) {
-                    tsdf[2 * g] = 0.05f;
+                if (V >= 3 && nearv < 2 && val[g] < 0) {
+                    val[g] = 0.05f;
                 }
-                tsdf[2 * g + 1] = sw;
+                wgt[g] = (uint8_t)(sw > 255 ? 255 : sw);
 
                 for (d = 0; d < 3; d++) {
-                    col[3 * g + d] = cw > 0 ? c[d] / cw : 0.5f;
+                    float cc = cw > 0 ? c[d] / cw : 0.5f;
+
+                    col[3 * g + d] = (uint8_t)lrintf((cc < 0 ? 0 : cc > 1 ? 1 : cc) * 255);
                 }
             }
         }
@@ -660,7 +665,7 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
            (x, z, -y) */
         double af[12] = {cell, 0, 0, lo[0], 0, 0, cell, lo[2], 0, -cell, 0, -lo[1]};
 
-        if (save_jnifti(volume, tsdf, nx, ny, nz, cell, trunc, af) != 0) {
+        if (save_jnifti(volume, val, wgt, nx, ny, nz, cell, trunc, af) != 0) {
             goto done;
         }
     }
@@ -707,9 +712,9 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
 
                     for (a = 0; a < 8; a++) {
                         g[a] = ((size_t)(z + (a >> 2)) * ny + (y + ((a >> 1) & 1))) * nx + x + (a & 1);
-                        f[a] = tsdf[2 * g[a]];
+                        f[a] = val[g[a]];
 
-                        if (tsdf[2 * g[a] + 1] <= 0) {
+                        if (wgt[g[a]] == 0) {
                             skip = 1;
                         }
                     }
@@ -778,7 +783,7 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
 
                                 for (d = 0; d < 3; d++) {
                                     c[nc].p[d] = pa[d] + s * (pb[d] - pa[d]);
-                                    c[nc].c[d] = col[3 * ga + d] + s * (col[3 * gb + d] - col[3 * ga + d]);
+                                    c[nc].c[d] = (col[3 * ga + d] + s * (col[3 * gb + d] - col[3 * ga + d])) / 255.f;
                                 }
 
                                 nc++;
@@ -933,7 +938,8 @@ done:
     free(w2c);
     free(kk);
     free(ok);
-    free(tsdf);
+    free(val);
+    free(wgt);
     free(col);
     return rc;
 }
@@ -1187,9 +1193,10 @@ static int save_jnii1(const char* path, const void* data, int isfloat, int nx, i
 }
 
 /* the fused distance volume and its weights, as two JNIfTI files: path, and
- * path with _weight before the extension; tsdf: the lattice's (value,
- * weight) pairs, x fastest */
-static int save_jnifti(const char* path, const float* tsdf, int nx, int ny, int nz, float cell, float trunc,
+ * path with _weight before the extension; val, wgt: the lattice's values
+ * (in truncations) and photo counts, x fastest */
+static int save_jnifti(const char* path, const float* val, const uint8_t* wgt, int nx, int ny, int nz, float cell,
+                       float trunc,
                        const double affine[12]) {
     size_t N = (size_t)nx * ny * nz, x, y, z, L = strlen(path);
     float* d = (float*)malloc(sizeof(float) * N);
@@ -1213,10 +1220,8 @@ static int save_jnifti(const char* path, const float* tsdf, int nx, int ny, int 
         for (y = 0; y < (size_t)ny; y++) {
             for (x = 0; x < (size_t)nx; x++) {
                 size_t g = (z * ny + y) * nx + x, o = (x * ny + y) * nz + z;
-                float wv = tsdf[2 * g + 1];
-
-                d[o] = wv > 0 ? tsdf[2 * g] * trunc : NAN;
-                wt[o] = (uint8_t)(wv > 255 ? 255 : wv);
+                d[o] = wgt[g] ? val[g] * trunc : NAN;
+                wt[o] = wgt[g];
             }
         }
     }
