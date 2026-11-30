@@ -2544,7 +2544,7 @@ static double splat_now() {
 }
 
 extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
-                                const char* ply, const char* mesh, int res, pz_ai_progress cb, void* user,
+                                const char* ply, const char* mesh, int res, int smooth, pz_ai_progress cb, void* user,
                                 char* info, int infolen) {
     const int S = 448;
     const size_t P = (size_t)S * S;
@@ -2677,6 +2677,21 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
 
     int ng = 0, nv = 0, nf = 0;
 
+    /* for working on the mesh without the network: the raw arrays */
+    if (const char* dd = getenv("PZ_SPLAT_DUMP")) {
+        FILE* fp = fopen(dd, "wb");
+
+        if (fp) {
+            int hdr[2] = {n, S};
+            fwrite(hdr, sizeof(int), 2, fp);
+            fwrite(pose.data(), sizeof(float), pose.size(), fp);
+            fwrite(depth.data(), sizeof(float), depth.size(), fp);
+            fwrite(conf.data(), sizeof(float), conf.size(), fp);
+            fwrite(rgb.data(), sizeof(float), rgb.size(), fp);
+            fclose(fp);
+        }
+    }
+
     if (ply && *ply) {
         pz_splat sp;
 
@@ -2700,6 +2715,11 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
 
         if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, &m) != 0) {
             return fail("cannot build the mesh");
+        }
+
+        if (pz_mesh_clean(&m, 0.02f, smooth) != 0) {
+            pz_mesh_free(&m);
+            return fail("out of memory");
         }
 
         nv = m.nv;

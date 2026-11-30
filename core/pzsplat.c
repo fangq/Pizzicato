@@ -562,7 +562,9 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
     nx = (int)ceilf((hi[0] - lo[0]) / cell) + 1;
     ny = (int)ceilf((hi[1] - lo[1]) / cell) + 1;
     nz = (int)ceilf((hi[2] - lo[2]) / cell) + 1;
-    trunc = 4 * cell;
+    /* the views' depths disagree by a few cells (on a table seen at a slant,
+       more): a narrower band leaves each view its own sheet of surface */
+    trunc = 10 * cell;
     NP = (size_t)nx * ny * nz;
     tsdf = (float*)malloc(sizeof(float) * 2 * NP); /* value, weight */
     col = (float*)malloc(sizeof(float) * 3 * NP);
@@ -582,6 +584,7 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
                 size_t g = ((size_t)z * ny + y) * nx + x;
                 float p[3] = {lo[0] + x * cell, lo[1] + y * cell, lo[2] + z * cell};
                 float sd = 0, sw = 0, c[3] = {0, 0, 0}, cw = 0;
+                int nearv = 0;
 
                 for (vv = 0; vv < V; vv++) {
                     const float* m = w2c + 12 * vv, *k = kk + 4 * vv;
@@ -616,8 +619,9 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
 
                     sd += sdf > trunc ? 1.0f : sdf / trunc;
                     sw += 1;
+                    nearv += sdf < trunc;
 
-                    if (sdf < trunc) {
+                    if (fabsf(sdf) < 0.4f * trunc) { /* the colour: nearer */
                         const float* im = images + (size_t)vv * 3 * P + (size_t)w * S + u;
 
                         c[0] += im[0];
@@ -628,6 +632,12 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
                 }
 
                 tsdf[2 * g] = sw > 0 ? sd / sw : 1.0f;
+
+                /* a surface only where two views put one (of three or more):
+                   one view's stray depth makes the floating bits */
+                if (V >= 3 && nearv < 2 && tsdf[2 * g] < 0) {
+                    tsdf[2 * g] = 0.05f;
+                }
                 tsdf[2 * g + 1] = sw;
 
                 for (d = 0; d < 3; d++) {
@@ -1089,4 +1099,182 @@ int pz_mesh_save_jmesh(const pz_mesh* m, const char* path, int binary) {
     j_close(&w);
     free(f1);
     return (fclose(w.f) == 0 && rc == 0) ? 0 : -1;
+}
+
+/* ---------------- clean-up ---------------- */
+
+static int uf_find(int* p, int a) {
+    while (p[a] != a) {
+        p[a] = p[p[a]];
+        a = p[a];
+    }
+
+    return a;
+}
+
+int pz_mesh_clean(pz_mesh* m, float min_part, int smooth) {
+    int nv = m->nv, nf = m->nf, i, k, d;
+    int* par = NULL, *cnt = NULL, *map = NULL, *deg = NULL, *adj = NULL;
+    float* tmp = NULL;
+    int rc = -1, big = 0, nv2 = 0, nf2 = 0;
+
+    if (nv < 3 || nf < 1) {
+        return 0;
+    }
+
+    par = (int*)malloc(sizeof(int) * nv);
+    cnt = (int*)calloc(nv, sizeof(int));
+    map = (int*)malloc(sizeof(int) * nv);
+
+    if (!par || !cnt || !map) {
+        goto done;
+    }
+
+    /* the connected pieces; those under min_part of the largest go */
+    for (i = 0; i < nv; i++) {
+        par[i] = i;
+    }
+
+    for (k = 0; k < nf; k++) {
+        int a = uf_find(par, m->f[3 * k]), b = uf_find(par, m->f[3 * k + 1]), c = uf_find(par, m->f[3 * k + 2]);
+
+        if (a != b) {
+            par[b] = a;
+        }
+
+        c = uf_find(par, c);
+        a = uf_find(par, a);
+
+        if (a != c) {
+            par[c] = a;
+        }
+    }
+
+    for (k = 0; k < nf; k++) {
+        int r = uf_find(par, m->f[3 * k]);
+
+        if (++cnt[r] > big) {
+            big = cnt[r];
+        }
+    }
+
+    for (i = 0; i < nv; i++) {
+        map[i] = -1;
+    }
+
+    for (k = 0; k < nf; k++) {
+        if (cnt[uf_find(par, m->f[3 * k])] >= min_part * big) {
+            for (d = 0; d < 3; d++) {
+                int v = m->f[3 * k + d];
+
+                if (map[v] < 0) {
+                    map[v] = nv2;
+                    nv2++;
+                }
+
+                m->f[3 * nf2 + d] = map[v];
+            }
+
+            nf2++;
+        }
+    }
+
+    /* compact the vertices (map is increasing in first use, not in index:
+       copy through a buffer) */
+    {
+        float* v2 = (float*)malloc(sizeof(float) * 3 * nv2);
+        uint8_t* c2 = (uint8_t*)malloc(3 * (size_t)nv2);
+
+        if (!v2 || !c2) {
+            free(v2);
+            free(c2);
+            goto done;
+        }
+
+        for (i = 0; i < nv; i++) {
+            if (map[i] >= 0) {
+                memcpy(v2 + 3 * map[i], m->v + 3 * i, sizeof(float) * 3);
+                memcpy(c2 + 3 * map[i], m->rgb + 3 * i, 3);
+            }
+        }
+
+        free(m->v);
+        free(m->rgb);
+        m->v = v2;
+        m->rgb = c2;
+        m->nv = nv = nv2;
+        m->nf = nf = nf2;
+    }
+
+    /* Taubin's lambda|mu smoothing (no shrinking), uniform weights over the
+       edge neighbours */
+    if (smooth > 0 && nv > 0) {
+        int* off;
+
+        deg = (int*)calloc((size_t)nv + 1, sizeof(int));
+        adj = (int*)malloc(sizeof(int) * 6 * (size_t)nf);
+        tmp = (float*)malloc(sizeof(float) * 3 * (size_t)nv);
+
+        if (!deg || !adj || !tmp) {
+            goto done;
+        }
+
+        for (k = 0; k < nf; k++) {
+            for (d = 0; d < 3; d++) {
+                deg[m->f[3 * k + d] + 1] += 2;
+            }
+        }
+
+        for (i = 0; i < nv; i++) {
+            deg[i + 1] += deg[i];
+        }
+
+        off = map; /* reuse: the fill position of each vertex */
+
+        for (i = 0; i < nv; i++) {
+            off[i] = deg[i];
+        }
+
+        for (k = 0; k < nf; k++) {
+            for (d = 0; d < 3; d++) {
+                int a = m->f[3 * k + d];
+
+                adj[off[a]++] = m->f[3 * k + (d + 1) % 3];
+                adj[off[a]++] = m->f[3 * k + (d + 2) % 3];
+            }
+        }
+
+        for (k = 0; k < 2 * smooth; k++) {
+            float f = (k & 1) ? -0.53f : 0.5f;
+
+            #pragma omp parallel for
+
+            for (i = 0; i < nv; i++) {
+                float s[3] = {0, 0, 0};
+                int j, n = deg[i + 1] - deg[i], e;
+
+                for (j = deg[i]; j < deg[i + 1]; j++) {
+                    for (e = 0; e < 3; e++) {
+                        s[e] += m->v[3 * adj[j] + e];
+                    }
+                }
+
+                for (e = 0; e < 3; e++) {
+                    tmp[3 * i + e] = n > 0 ? m->v[3 * i + e] + f * (s[e] / n - m->v[3 * i + e]) : m->v[3 * i + e];
+                }
+            }
+
+            memcpy(m->v, tmp, sizeof(float) * 3 * (size_t)nv);
+        }
+    }
+
+    rc = 0;
+done:
+    free(par);
+    free(cnt);
+    free(map);
+    free(deg);
+    free(adj);
+    free(tmp);
+    return rc;
 }

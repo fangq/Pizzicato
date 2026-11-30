@@ -5122,6 +5122,7 @@ type
     Filters: array of string;
     Rotates: array of Integer;
     OutMesh, OutPly: string;
+    Smooth: Integer;
     RC, Step, Steps: Integer;
     Info, Err: string;
     procedure Execute; override;
@@ -5176,7 +5177,7 @@ begin
     RC := pz_ai_splat_make(PAnsiChar(PzAIModelDir + '/' + SPLAT_BACKBONE_FILE),
       PAnsiChar(PzAIModelDir + '/' + SPLAT_HEADS_FILE),
       IfThen(GetEnvironmentVariable('PZ_AI_DEVICE') = 'cpu', PZ_AI_CPU, PZ_AI_OPENCL),
-      @Img[0], n, PAnsiChar(Pointer(OutPly)), PAnsiChar(Pointer(OutMesh)), 0,
+      @Img[0], n, PAnsiChar(Pointer(OutPly)), PAnsiChar(Pointer(OutMesh)), 0, Smooth,
       @SplatProgress, Self, @Buf[0], SizeOf(Buf));
     Info := StrPas(PAnsiChar(@Buf[0]));
     if RC <> 0 then
@@ -5222,7 +5223,7 @@ var
   L: TList;
   F: TForm;
   Lbl: TLabel;
-  R: TRadioGroup;
+  R, RS: TRadioGroup;
   Cb: TCheckBox;
   B1, B2: TButton;
   SD: TSaveDialog;
@@ -5231,6 +5232,7 @@ var
   Names: TStringList;
   Base, Ext: string;
   Ply: Boolean;
+  Sm: Integer;
 begin
   if FSplatBusy then
   begin
@@ -5277,11 +5279,22 @@ begin
         'takes about 20 seconds to set up.';
       R := TRadioGroup.Create(F);
       R.Parent := F;
-      R.SetBounds(10, 150, 440, 80);
+      R.SetBounds(10, 150, 215, 80);
       R.Caption := 'Mesh (JMesh)';
       R.Items.Add('Binary (.bmsh, smaller)');
       R.Items.Add('Text JSON (.jmsh)');
       R.ItemIndex := 0;
+      { floating bits are always dropped; smoothing evens out the bumps
+        (Taubin's, without shrinking) }
+      RS := TRadioGroup.Create(F);
+      RS.Parent := F;
+      RS.SetBounds(235, 150, 215, 80);
+      RS.Caption := 'Smoothing';
+      RS.Columns := 3;
+      RS.Items.Add('None');
+      RS.Items.Add('Light');
+      RS.Items.Add('Strong');
+      RS.ItemIndex := 1;
       Cb := TCheckBox.Create(F);
       Cb.Parent := F;
       Cb.SetBounds(14, 240, 436, 24);
@@ -5303,6 +5316,7 @@ begin
         Exit;
       Ext := IfThen(R.ItemIndex = 0, '.bmsh', '.jmsh');
       Ply := Cb.Checked;
+      Sm := IfThen(RS.ItemIndex = 0, 0, IfThen(RS.ItemIndex = 1, 10, 30));
     finally
       F.Free;
     end;
@@ -5341,6 +5355,7 @@ begin
       T.Rotates[i] := TPzPhoto(L[i]).Rotate;
     end;
     T.OutMesh := Base;
+    T.Smooth := Sm;
     if Ply then
       T.OutPly := ChangeFileExt(Base, '.ply');
     FSplatBusy := True;

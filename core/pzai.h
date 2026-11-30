@@ -121,11 +121,13 @@ int  pz_ai_caption(pz_ai* h, const pz_image* img, char* text, int max);
  * two halves of tools/export_anysplat.py. Each photo is cropped to its
  * centre square at 448 px. The backbone runs on the GPU up to 8 photos
  * (PZ_SPLAT_GPU_MAX), else on the CPU; res: the mesh grid, cells along
- * the scene (0: automatic, around the subject at the depth maps' detail).
+ * the scene (0: automatic, around the subject at the depth maps' detail);
+ * smooth: rounds of smoothing on the mesh (0 none, 10 light, 30 strong;
+ * floating bits are dropped either way, pz_mesh_clean).
  * cb gets (done, n + 2). info (may be NULL) gets a one-line summary.
  * 0, 1 when cancelled, negative on error. */
 int  pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
-                      const char* ply, const char* mesh, int res, pz_ai_progress cb, void* user,
+                      const char* ply, const char* mesh, int res, int smooth, pz_ai_progress cb, void* user,
                       char* info, int infolen);
 
 #ifdef __cplusplus

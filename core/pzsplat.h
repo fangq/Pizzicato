@@ -67,6 +67,12 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
                   int res, float keep, pz_mesh* out);
 void pz_mesh_free(pz_mesh* m);
 
+/* clean a mesh in place: the connected pieces with fewer than min_part
+ * (0.02) of the largest one's triangles dropped, then `smooth` rounds of
+ * Taubin's lambda|mu smoothing (0: none; 10 light, 30 strong), which
+ * evens out bumps without shrinking the model. 0 or -1. */
+int pz_mesh_clean(pz_mesh* m, float min_part, int smooth);
+
 /* JMesh (neurojson.org/jmesh): MeshVertex3 {Data, Properties.Color} and
  * MeshTri3 (1-based), arrays zlib-compressed as JData annotated arrays;
  * binary 1 writes BJData (.bmsh), 0 text JSON (.jmsh). 0 or -1. */

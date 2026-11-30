@@ -35,7 +35,7 @@ function pz_ai_run_tiled(h: Ppz_ai; img, out_: Ppz_image;
 { 3-D from photos (AnySplat): n photos -> 3-D Gaussians (.ply) and a mesh
   (JMesh .bmsh / .jmsh); nil skips an output (core/pzai.h) }
 function pz_ai_splat_make(backbone, heads: PAnsiChar; device: cint;
-  photos: Ppz_image; n: cint; ply, mesh: PAnsiChar; res: cint;
+  photos: Ppz_image; n: cint; ply, mesh: PAnsiChar; res, smooth: cint;
   cb: Tpz_ai_progress; user: Pointer; info: PAnsiChar; infolen: cint): cint;
   cdecl; external;
 

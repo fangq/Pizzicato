@@ -14,9 +14,10 @@
  *        the photo at full size, or fitted in size x size; also out.depth.png)
  *   pzai_cli [-d ...] [-t size] --restore-faces yunet.mnn gfpgan.mnn photo out.jpg
  *       (GFPGAN on each face; the photo at full size or fitted in size x size)
- *   pzai_cli [-d ...] [-t res] --splat backbone.mnn heads.mnn out.ply out.(jmsh|bmsh) photo...
+ *   pzai_cli [-d ...] [-t res] [-s smooth] --splat backbone.mnn heads.mnn out.ply out.(jmsh|bmsh) photo...
  *       (AnySplat: 3-D Gaussians and a coloured mesh from 2..32 photos; res:
- *        the mesh grid, 256; "-" skips an output)
+ *        the mesh grid, 0 = around the subject; smooth: 0 none, 10 light (the
+ *        default), 30 strong; "-" skips an output)
  *   pzai_cli [-d ...] --remove sam_enc.mnn sam_dec.mnn lama.mnn photo "x,y" out.jpg
  *       (select the subject at x,y -- 0..1 of the photo -- and remove it;
  *        also writes out.jpg.mask.png-like out.mask.pgm)
@@ -49,7 +50,7 @@ static int progress(void* user, int done, int total) {
 }
 
 int main(int argc, char** argv) {
-    int device = PZ_AI_OPENCL, tile = 0, overlap = 32, quality = 95, raw = 0, clip = 0, i;
+    int device = PZ_AI_OPENCL, smooth = 10, tile = 0, overlap = 32, quality = 95, raw = 0, clip = 0, i;
     const char* a[64];
     int na = 0;
 
@@ -59,6 +60,8 @@ int main(int argc, char** argv) {
             device = !strcmp(argv[i], "cpu") ? PZ_AI_CPU : !strcmp(argv[i], "vulkan") ? PZ_AI_VULKAN : PZ_AI_OPENCL;
         } else if (!strcmp(argv[i], "-t") && i + 1 < argc) {
             tile = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
+            smooth = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "-o") && i + 1 < argc) {
             overlap = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "-q") && i + 1 < argc) {
@@ -185,7 +188,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "%d photos loaded in %.0f ms\n", np, (now() - t0) * 1e3);
         t0 = now();
         rc = pz_ai_splat_make(a[0], a[1], device, ph, np, strcmp(a[2], "-") ? a[2] : NULL,
-                              strcmp(a[3], "-") ? a[3] : NULL, tile, progress, NULL, info, sizeof(info));
+                              strcmp(a[3], "-") ? a[3] : NULL, tile, smooth, progress, NULL, info, sizeof(info));
 
         for (k = 0; k < np; k++) {
             pz_free(ph + k);
