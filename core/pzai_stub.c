@@ -207,3 +207,27 @@ int pz_ai_splat_make(const char* backbone, const char* heads, int device, const 
     (void)infolen;
     return -1;
 }
+
+int pz_ai_trellis_coarse(const char* dir, int device, const pz_image* views, const unsigned char* const* masks,
+                         int n, const unsigned char* init, float t0, float cfg, int steps, unsigned seed,
+                         const float* noise, unsigned char* occ, float* logits,
+                         pz_ai_progress cb, void* user, char* info, int infolen) {
+    (void)dir;
+    (void)device;
+    (void)views;
+    (void)masks;
+    (void)n;
+    (void)init;
+    (void)t0;
+    (void)cfg;
+    (void)steps;
+    (void)seed;
+    (void)noise;
+    (void)occ;
+    (void)logits;
+    (void)cb;
+    (void)user;
+    (void)info;
+    (void)infolen;
+    return -1;
+}

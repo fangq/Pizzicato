@@ -576,6 +576,7 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
         fprintf(stderr, "[splat] TSDF grid %d x %d x %d, cell %.5f, box %.3f..%.3f %.3f..%.3f %.3f..%.3f\n", nx, ny, nz, cell,
                 lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
     }
+
     val = (float*)malloc(sizeof(float) * NP);
     wgt = (uint8_t*)malloc(NP);
     col = (uint8_t*)malloc(3 * NP);
@@ -649,6 +650,7 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
                 if (V >= 3 && nearv < 2 && val[g] < 0) {
                     val[g] = 0.05f;
                 }
+
                 wgt[g] = (uint8_t)(sw > 255 ? 255 : sw);
 
                 for (d = 0; d < 3; d++) {

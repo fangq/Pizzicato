@@ -18,6 +18,10 @@
  *       (AnySplat: 3-D Gaussians and a coloured mesh from 2..32 photos; res:
  *        the mesh grid, 0 = around the subject; smooth: 0 none, 10 light (the
  *        default), 30 strong; vol: the distance volume as JNIfTI; "-" skips an output)
+ *   pzai_cli [-d ...] [--t0 t] [--cfg s] [--noise noise.f32] --trellis model_dir out.occ init.occ|- photo mask ...
+ *       (TRELLIS stage 1: the coarse 64^3 occupancy of the object in the photos,
+ *        each cut out by its mask; init: a 64^3 occupancy (bytes) to refine from
+ *        flow time t (default 0.5), "-" to generate; also out.occ.logits.f32)
  *   pzai_cli [-d ...] --remove sam_enc.mnn sam_dec.mnn lama.mnn photo "x,y" out.jpg
  *       (select the subject at x,y -- 0..1 of the photo -- and remove it;
  *        also writes out.jpg.mask.png-like out.mask.pgm)
@@ -51,7 +55,8 @@ static int progress(void* user, int done, int total) {
 
 int main(int argc, char** argv) {
     int device = PZ_AI_OPENCL, smooth = 10, tile = 0, overlap = 32, quality = 95, raw = 0, clip = 0, i;
-    const char* a[64], *vol = NULL;
+    const char* a[64], *vol = NULL, *noisef = NULL;
+    float t0arg = 0.5f, cfgarg = 7.5f;
     int na = 0;
 
     for (i = 1; i < argc; i++) {
@@ -86,6 +91,14 @@ int main(int argc, char** argv) {
             clip = 7;
         } else if (!strcmp(argv[i], "--splat")) {
             clip = 8;
+        } else if (!strcmp(argv[i], "--trellis")) {
+            clip = 9;
+        } else if (!strcmp(argv[i], "--t0") && i + 1 < argc) {
+            t0arg = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--cfg") && i + 1 < argc) {
+            cfgarg = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--noise") && i + 1 < argc) {
+            noisef = argv[++i];
         } else if (na < 64) {
             a[na++] = argv[i];
         }
@@ -169,6 +182,99 @@ int main(int argc, char** argv) {
         }
 
         pz_ai_close(h);
+        return 0;
+    }
+
+    if (clip == 9 && na >= 5 && (na - 3) % 2 == 0) {
+        int nv = (na - 3) / 2, k, rc;
+        pz_image* ph = (pz_image*)calloc((size_t)nv, sizeof(pz_image));
+        unsigned char** mk = (unsigned char**)calloc((size_t)nv, sizeof(unsigned char*));
+        unsigned char* occ = (unsigned char*)malloc(64 * 64 * 64), *init = NULL;
+        float* lg = (float*)malloc(64 * 64 * 64 * sizeof(float)), *nz = NULL;
+        char info[256], path[1024];
+        double t0 = now();
+
+        for (k = 0; k < nv; k++) {
+            pz_meta meta;
+            pz_image m = {0, 0, NULL};
+
+            if (pz_load(a[3 + 2 * k], 0, 0, 0, ph + k, &meta) != 0 || pz_load(a[4 + 2 * k], 0, 0, 0, &m, &meta) != 0 ||
+                    m.w != ph[k].w || m.h != ph[k].h) {
+                fprintf(stderr, "cannot load %s and its mask %s (same size)\n", a[3 + 2 * k], a[4 + 2 * k]);
+                return 1;
+            }
+
+            mk[k] = (unsigned char*)malloc((size_t)m.w * m.h);
+
+            for (size_t j = 0; j < (size_t)m.w * m.h; j++) {
+                mk[k][j] = (unsigned char)((m.px[j] >> 8) & 255);
+            }
+
+            pz_free(&m);
+        }
+
+        if (strcmp(a[2], "-")) {
+            FILE* f = fopen(a[2], "rb");
+            init = (unsigned char*)malloc(64 * 64 * 64);
+
+            if (!f || fread(init, 1, 64 * 64 * 64, f) != 64 * 64 * 64) {
+                fprintf(stderr, "cannot read the 64^3 occupancy %s\n", a[2]);
+                return 1;
+            }
+
+            fclose(f);
+        }
+
+        if (noisef) {
+            FILE* f = fopen(noisef, "rb");
+            nz = (float*)malloc(8 * 16 * 16 * 16 * sizeof(float));
+
+            if (!f || fread(nz, sizeof(float), 8 * 16 * 16 * 16, f) != 8 * 16 * 16 * 16) {
+                fprintf(stderr, "cannot read the noise %s\n", noisef);
+                return 1;
+            }
+
+            fclose(f);
+        }
+
+        fprintf(stderr, "%d views loaded in %.0f ms\n", nv, (now() - t0) * 1e3);
+        t0 = now();
+        rc = pz_ai_trellis_coarse(a[0], device, ph, (const unsigned char* const*)mk, nv, init, t0arg, cfgarg, 25, 1, nz,
+                                  occ, lg, progress, NULL, info, sizeof(info));
+
+        if (rc != 0) {
+            fprintf(stderr, "trellis: %s\n", pz_ai_error());
+            return 1;
+        }
+
+        FILE* f = fopen(a[1], "wb");
+
+        if (f) {
+            fwrite(occ, 1, 64 * 64 * 64, f);
+            fclose(f);
+        }
+
+        snprintf(path, sizeof(path), "%s.logits.f32", a[1]);
+        f = fopen(path, "wb");
+
+        if (f) {
+            fwrite(lg, sizeof(float), 64 * 64 * 64, f);
+            fclose(f);
+        }
+
+        printf("%s in %.1f s\n", info, now() - t0);
+
+        for (k = 0; k < nv; k++) {
+            pz_free(ph + k);
+            free(mk[k]);
+        }
+
+        free(ph);
+        free(mk);
+        free(occ);
+        free(init);
+        free(lg);
+        free(nz);
         return 0;
     }
 

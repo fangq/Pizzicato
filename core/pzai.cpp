@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2765,6 +2766,460 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
         }
 
         snprintf(info, (size_t)infolen, "%d photos (%s): %s", n, where.c_str(), what.c_str());
+    }
+
+    return 0;
+}
+
+/* ---------------- TRELLIS stage 1: the coarse shape ---------------- */
+
+/* TRELLIS-image-large (MIT): DINOv2 tokens of each view condition a flow
+ * transformer that denoises a 16^3 x 8 latent; the coarse VAE decodes it to a
+ * 64^3 occupancy. Exported from the PyTorch models (trellis/export_s1.py); the
+ * sampler below is TRELLIS's FlowEulerGuidanceIntervalSampler, with the
+ * guided velocity averaged over the views. */
+
+static const int TR_S = 518, TR_TOK = 1374, TR_C = 1024, TR_LAT = 8 * 16 * 16 * 16, TR_OCC = 64 * 64 * 64;
+
+/* Pillow's Lanczos (a = 3, the kernel widened when shrinking) from in to out samples */
+static void tr_coeffs(int in, int out, std::vector<int>& st, std::vector<int>& cnt, std::vector<float>& w, int& maxk) {
+    double scale = (double)in / out, fs = scale > 1 ? scale : 1, support = 3.0 * fs;
+    maxk = (int)ceil(support) * 2 + 1;
+    st.assign(out, 0);
+    cnt.assign(out, 0);
+    w.assign((size_t)out * maxk, 0.f);
+
+    for (int i = 0; i < out; i++) {
+        double c = (i + 0.5) * scale;
+        int x0 = std::max((int)(c - support + 0.5), 0), x1 = std::min((int)(c + support + 0.5), in);
+        double sum = 0;
+
+        for (int x = x0; x < x1; x++) {
+            double t = (x - c + 0.5) / fs, k = 0;
+
+            if (t == 0) {
+                k = 1;
+            } else if (fabs(t) < 3) {
+                k = 3 * sin(M_PI * t) * sin(M_PI * t / 3) / (M_PI * M_PI * t * t);
+            }
+
+            w[(size_t)i * maxk + (x - x0)] = (float)k;
+            sum += k;
+        }
+
+        for (int x = x0; x < x1; x++) {
+            w[(size_t)i * maxk + (x - x0)] = (float)(w[(size_t)i * maxk + (x - x0)] / (sum != 0 ? sum : 1));
+        }
+
+        st[i] = x0;
+        cnt[i] = x1 - x0;
+    }
+}
+
+/* one view as TRELLIS's preprocess_image + encode_image make it: the mask's box
+ * (> 0.8 opaque), a square 1.2 times its longer side around its centre, the
+ * object over black (premultiplied), Lanczos to 518 x 518, 8-bit steps; planar
+ * RGB 0..1 */
+static int tr_prep(const pz_image* im, const unsigned char* mask, float* out) {
+    int W = im->w, H = im->h, bx0 = W, by0 = H, bx1 = -1, by1 = -1;
+
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            if (mask[(size_t)y * W + x] > 204) {
+                bx0 = std::min(bx0, x);
+                bx1 = std::max(bx1, x);
+                by0 = std::min(by0, y);
+                by1 = std::max(by1, y);
+            }
+        }
+    }
+
+    if (bx1 < 0) {
+        return fail("a view's mask is empty");
+    }
+
+    double cx = (bx0 + bx1) / 2.0, cy = (by0 + by1) / 2.0;
+    int size = (int)(std::max(bx1 - bx0, by1 - by0) * 1.2), half = size / 2;
+    /* PIL's crop rounds the box to whole pixels with Python's round(): halves to even */
+    int x0 = (int)std::nearbyint(cx - half), y0 = (int)std::nearbyint(cy - half), cs = 2 * half;
+
+    if (cs < 8) {
+        return fail("a view's object is too small");
+    }
+
+    /* the premultiplied crop, transparent (black) outside the photo */
+    std::vector<float> crop((size_t)3 * cs * cs, 0.f);
+
+    for (int y = 0; y < cs; y++) {
+        int sy = y0 + y;
+
+        if (sy < 0 || sy >= H) {
+            continue;
+        }
+
+        for (int x = 0; x < cs; x++) {
+            int sx = x0 + x;
+
+            if (sx < 0 || sx >= W) {
+                continue;
+            }
+
+            uint32_t p = im->px[(size_t)sy * W + sx];
+            float a = mask[(size_t)sy * W + sx] / 255.f;
+            size_t k = (size_t)y * cs + x;
+            crop[k] = ((p >> 16) & 255) / 255.f * a;
+            crop[(size_t)cs * cs + k] = ((p >> 8) & 255) / 255.f * a;
+            crop[(size_t)2 * cs * cs + k] = (p & 255) / 255.f * a;
+        }
+    }
+
+    std::vector<int> st, cnt;
+    std::vector<float> w;
+    int mk;
+    tr_coeffs(cs, TR_S, st, cnt, w, mk);
+    std::vector<float> tmp((size_t)cs * TR_S);
+
+    for (int c = 0; c < 3; c++) {
+        const float* src = crop.data() + (size_t)c * cs * cs;
+
+        for (int y = 0; y < cs; y++) {   /* rows */
+            for (int i = 0; i < TR_S; i++) {
+                float s = 0;
+                const float* wk = w.data() + (size_t)i * mk;
+                const float* r = src + (size_t)y * cs + st[i];
+
+                for (int j = 0; j < cnt[i]; j++) {
+                    s += wk[j] * r[j];
+                }
+
+                tmp[(size_t)y * TR_S + i] = s;
+            }
+        }
+
+        float* o = out + (size_t)c * TR_S * TR_S;
+
+        for (int i = 0; i < TR_S; i++) {   /* columns */
+            for (int x = 0; x < TR_S; x++) {
+                float s = 0;
+                const float* wk = w.data() + (size_t)i * mk;
+
+                for (int j = 0; j < cnt[i]; j++) {
+                    s += wk[j] * tmp[(size_t)(st[i] + j) * TR_S + x];
+                }
+
+                /* Pillow rounds to 8 bits, TRELLIS then truncates the premultiplied value */
+                s = std::min(std::max(s, 0.f), 1.f);
+                o[(size_t)i * TR_S + x] = floorf(s * 255.f + 1e-4f) / 255.f;
+            }
+        }
+    }
+
+    return 0;
+}
+
+/* one run of a TRELLIS model: named float inputs in, one named output out */
+struct tr_in {
+    const char* name;
+    std::vector<int> shape;
+    const float* data;
+};
+
+static int tr_run(pz_ai* h, const std::vector<tr_in>& ins, const char* oname, float* out, size_t n) {
+    for (const tr_in& i : ins) {
+        if (copy_input(h, i.name, i.shape, i.data) != 0) {
+            return -1;
+        }
+    }
+
+    if (h->net->runSession(h->sess) != MNN::NO_ERROR) {
+        return fail("MNN runSession failed");
+    }
+
+    if (h->cache_dirty) {
+        h->net->updateCacheFile(h->sess);
+        h->cache_dirty = false;
+    }
+
+    MNN::Tensor* t = h->net->getSessionOutput(h->sess, oname);
+
+    if (!t || (size_t)t->elementSize() != n) {
+        return fail(std::string("not the TRELLIS model expected (output ") + oname + ")");
+    }
+
+    MNN::Tensor host(t, MNN::Tensor::CAFFE);
+    t->copyToHostTensor(&host);
+    memcpy(out, host.host<float>(), n * sizeof(float));
+    return all_finite(out, n) ? 0 : fail("the TRELLIS model's output is not finite");
+}
+
+/* open a model on the GPU when it has mb free, else on the CPU */
+static int tr_open(const std::string& path, int device, long mb, pz_ai** h, std::string& be) {
+    int dev = device != PZ_AI_CPU && gpu_has_mb(mb) ? device : PZ_AI_CPU;
+
+    if (pz_ai_open(path.c_str(), dev, -1, 0, h) != 0) {
+        return -1;
+    }
+
+    be = pz_ai_backend(*h);
+    return 0;
+}
+
+/* run fn on the GPU (when it has the room); on garbage or failure, once more on the CPU */
+template <class F>
+static int tr_with(const std::string& path, int device, long mb, const char* what, F fn, std::string& be) {
+    for (int pass = 0; pass < 2; pass++) {
+        pz_ai* h = nullptr;
+        double t0 = splat_now();
+
+        if (tr_open(path, pass ? PZ_AI_CPU : device, mb, &h, be) != 0) {
+            return -1;
+        }
+
+        double t1 = splat_now();
+        int rc = fn(h);
+
+        if (getenv("PZ_AI_VERBOSE")) {
+            fprintf(stderr, "\n[trellis] %s on %s (GPU free %ld MB, wanted %ld): open %.1f s, run %.1f s%s%s\n", what,
+                    be.c_str(), gpu_free_mb(), mb, t1 - t0, splat_now() - t1, rc < 0 ? ": " : "", rc < 0 ? g_err.c_str() : "");
+        }
+
+        pz_ai_close(h);
+
+        if (rc >= 0 || be == "cpu") {
+            return rc;
+        }
+    }
+
+    return -1;
+}
+
+extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image* views, const unsigned char* const* masks,
+                                    int n, const unsigned char* init, float t0, float cfg, int steps, unsigned seed,
+                                    const float* noise, unsigned char* occ, float* logits,
+                                    pz_ai_progress cb, void* user, char* info, int infolen) {
+    g_err.clear();
+
+    if (info && infolen > 0) {
+        info[0] = 0;
+    }
+
+    if (n < 1 || n > 32 || !views || !masks || !occ) {
+        return fail("TRELLIS needs 1 to 32 views");
+    }
+
+    if (steps < 1 || steps > 200) {
+        steps = 25;
+    }
+
+    const std::string d = std::string(dir) + "/";
+    const size_t I = (size_t)3 * TR_S * TR_S, T = (size_t)TR_TOK * TR_C;
+
+    /* the schedule: TRELLIS's, t' = 3 t / (1 + 2 t) over steps + 1 even points */
+    const double RT = 3.0, SMIN = 1e-5;
+    std::vector<double> ts(steps + 1);
+
+    for (int i = 0; i <= steps; i++) {
+        double t = 1.0 - (double)i / steps;
+        ts[i] = RT * t / (1 + (RT - 1) * t);
+    }
+
+    int k0 = 0;   /* the first step at or below t0 */
+
+    if (init) {
+        while (k0 < steps && ts[k0] > t0 + 1e-9) {
+            k0++;
+        }
+    }
+
+    int nsteps = steps - k0, total = n + nsteps + 2, done = 0;
+
+    /* 1. the views and their DINOv2 tokens */
+    std::vector<float> img(I), tok((size_t)n * T);
+    std::string be_dino, be_flow, be_vae;
+    int rc = 0;
+    const char* tokf = getenv("PZ_TRELLIS_TOK");   /* tests: the tokens from a file */
+
+    if (tokf && *tokf) {
+        FILE* f = fopen(tokf, "rb");
+
+        if (!f || fread(tok.data(), sizeof(float), tok.size(), f) != tok.size()) {
+            if (f) {
+                fclose(f);
+            }
+
+            return fail(std::string("cannot read the tokens ") + tokf);
+        }
+
+        fclose(f);
+        done = n;
+    } else rc = tr_with(d + "trellis_dino.mnn", device, 2600, "DINOv2", [&](pz_ai * h) {
+        for (int v = 0; v < n; v++) {
+            if (tr_prep(views + v, masks[v], img.data()) != 0) {
+                return -1;
+            }
+
+            if (const char* dd = getenv("PZ_TRELLIS_DUMP")) {
+                char p[1024];
+                snprintf(p, sizeof(p), "%s_img%d.bin", dd, v);
+                if (FILE* f = fopen(p, "wb")) {
+                    fwrite(img.data(), sizeof(float), img.size(), f);
+                    fclose(f);
+                }
+            }
+
+            if (
+                    tr_run(h, {{"img", {1, 3, TR_S, TR_S}, img.data()}}, "tok", tok.data() + (size_t)v * T, T) != 0) {
+                return -1;
+            }
+
+            if (cb && cb(user, ++done, total)) {
+                return 1;
+            }
+        }
+
+        return 0;
+    }, be_dino);
+
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (const char* dd = getenv("PZ_TRELLIS_DUMP")) {
+        std::string p = std::string(dd) + "_tok.bin";
+        if (FILE* f = fopen(p.c_str(), "wb")) {
+            fwrite(tok.data(), sizeof(float), tok.size(), f);
+            fclose(f);
+        }
+    }
+
+    /* 2. where the flow starts: noise, or the given shape noised to t0 */
+    std::vector<float> x(TR_LAT), z0(TR_LAT, 0.f);
+
+    if (noise) {
+        memcpy(x.data(), noise, TR_LAT * sizeof(float));
+    } else {
+        std::mt19937 g(seed);
+        std::normal_distribution<float> nd(0.f, 1.f);
+
+        for (float& e : x) {
+            e = nd(g);
+        }
+    }
+
+    double tstart = init ? ts[k0] : 1.0;
+
+    if (init && k0 > 0) {
+        std::vector<float> o(TR_OCC);
+
+        for (int i = 0; i < TR_OCC; i++) {
+            o[i] = init[i] ? 1.f : 0.f;
+        }
+
+        rc = tr_with(d + "trellis_ssenc.mnn", device, 1500, "encoder", [&](pz_ai * h) {
+            return tr_run(h, {{"occ", {1, 1, 64, 64, 64}, o.data()}}, "z", z0.data(), TR_LAT);
+        }, be_vae);
+
+        if (rc != 0) {
+            return rc;
+        }
+
+        double a = 1 - tstart, b = SMIN + (1 - SMIN) * tstart;
+
+        for (int i = 0; i < TR_LAT; i++) {
+            x[i] = (float)(a * z0[i] + b * x[i]);
+        }
+    }
+
+    if (cb && cb(user, ++done, total)) {
+        return 1;
+    }
+
+    /* 3. Euler steps of the guided flow, the velocity averaged over the views
+       (the unconditional one, with all-zero tokens, is the same for each) */
+    rc = tr_with(d + "trellis_flow.mnn", device, 6500, "flow", [&](pz_ai * h) {
+        std::vector<float> v(TR_LAT), vc(TR_LAT), zero(T, 0.f);
+
+        for (int k = k0; k < steps; k++) {
+            float tt = (float)(1000.0 * ts[k]);
+            std::fill(vc.begin(), vc.end(), 0.f);
+
+            for (int i = 0; i < n; i++) {
+                if (tr_run(h, {{"x", {1, 8, 16, 16, 16}, x.data()}, {"t", {1}, &tt}, {"cond", {1, TR_TOK, TR_C}, tok.data() + (size_t)i * T}},
+                           "v", v.data(), TR_LAT) != 0) {
+                    return -1;
+                }
+
+                for (int j = 0; j < TR_LAT; j++) {
+                    vc[j] += v[j] / n;
+                }
+            }
+
+            if (ts[k] >= 0.5 && ts[k] <= 1.0 && cfg != 0) {
+                if (tr_run(h, {{"x", {1, 8, 16, 16, 16}, x.data()}, {"t", {1}, &tt}, {"cond", {1, TR_TOK, TR_C}, zero.data()}},
+                           "v", v.data(), TR_LAT) != 0) {
+                    return -1;
+                }
+
+                for (int j = 0; j < TR_LAT; j++) {
+                    vc[j] = (1 + cfg) * vc[j] - cfg * v[j];
+                }
+            }
+
+            float dt = (float)(ts[k] - ts[k + 1]);
+
+            for (int j = 0; j < TR_LAT; j++) {
+                x[j] -= dt * vc[j];
+            }
+
+            if (const char* dd = getenv("PZ_TRELLIS_DUMP")) {
+                char p[1024];
+                snprintf(p, sizeof(p), "%s_x%02d.bin", dd, k - k0);
+                if (FILE* f = fopen(p, "wb")) {
+                    fwrite(x.data(), sizeof(float), TR_LAT, f);
+                    fclose(f);
+                }
+            }
+
+            if (cb && cb(user, ++done, total)) {
+                return 1;
+            }
+        }
+
+        return 0;
+    }, be_flow);
+
+    if (rc != 0) {
+        return rc;
+    }
+
+    /* 4. the occupancy */
+    std::vector<float> lg(TR_OCC);
+    rc = tr_with(d + "trellis_ssdec.mnn", device, 1500, "decoder", [&](pz_ai * h) {
+        return tr_run(h, {{"z", {1, 8, 16, 16, 16}, x.data()}}, "logits", lg.data(), TR_OCC);
+    }, be_vae);
+
+    if (rc != 0) {
+        return rc;
+    }
+
+    int nv = 0;
+
+    for (int i = 0; i < TR_OCC; i++) {
+        occ[i] = lg[i] > 0;
+        nv += occ[i];
+    }
+
+    if (logits) {
+        memcpy(logits, lg.data(), TR_OCC * sizeof(float));
+    }
+
+    if (cb) {
+        cb(user, total, total);
+    }
+
+    if (info && infolen > 0) {
+        snprintf(info, (size_t)infolen, "%d views (%s): %d of 64^3 voxels, %d steps from t = %.2f", n,
+                 be_flow.c_str(), nv, nsteps, tstart);
     }
 
     return 0;

@@ -133,6 +133,24 @@ int  pz_ai_splat_make(const char* backbone, const char* heads, int device, const
                       pz_ai_progress cb, void* user,
                       char* info, int infolen);
 
+/* TRELLIS (TRELLIS-image-large, MIT), stage 1: the coarse shape of the object
+ * the views show, as a 64^3 occupancy in TRELLIS's frame (the object centred
+ * in [-0.5, 0.5]^3, z up; voxel [x][y][z], x slowest).
+ *   dir     the models: trellis_dino.mnn (DINOv2 ViT-L/14-reg), trellis_flow.mnn
+ *           (the flow transformer), trellis_ssenc.mnn / trellis_ssdec.mnn (the coarse VAE)
+ *   views   n photos of the object; masks[i] (w x h bytes, > 204 = the object)
+ *           cuts each out, as TRELLIS's preprocessing does
+ *   init    NULL: generated from noise; else a 64^3 occupancy to refine (SDEdit
+ *           from flow time t0, 0 < t0 < 1: lower keeps more of it)
+ *   cfg     guidance strength (TRELLIS: 7.5), steps the schedule's length (25)
+ *   noise   NULL: from seed; else 8 * 16^3 floats (for reproducing a run)
+ *   occ     out: 64^3 bytes, 1 = occupied; logits (may be NULL): 64^3 floats
+ * Returns 0, 1 when cancelled, -1 (pz_ai_error). */
+int  pz_ai_trellis_coarse(const char* dir, int device, const pz_image* views, const unsigned char* const* masks,
+                          int n, const unsigned char* init, float t0, float cfg, int steps, unsigned seed,
+                          const float* noise, unsigned char* occ, float* logits,
+                          pz_ai_progress cb, void* user, char* info, int infolen);
+
 #ifdef __cplusplus
 }
 #endif
