@@ -55,7 +55,22 @@ typedef struct {
     float* v;       /* 3 nv; z up: the first camera's (x, z, -y) */
     uint8_t* rgb;   /* 3 nv */
     int32_t* f;     /* 3 nf, 0-based, counter-clockwise seen from outside */
+    float cell;     /* the grid cell it was made on (pz_splat_mesh) */
 } pz_mesh;
+
+/* an object's own frame: a mesh point m (z up) goes to q = R (m - c0) - ctr
+ * (z the table's normal, the object centred), and to its 64^3 voxel
+ * floor((q scale + 0.5) 64) (TRELLIS's: the longest side 0.98 of the cube) */
+typedef struct {
+    float R[9], c0[3], ctr[3], scale;
+} pz_frame;
+
+/* a shape for pz_splat_mesh to fill in what the photos did not see: a 64^3
+ * surface occupancy ([x][y][z], x slowest) in frame fr */
+typedef struct {
+    pz_frame fr;
+    const uint8_t* occ;
+} pz_prior;
 
 /* a surface: the depth maps fused into a truncated signed distance field on
  * a grid `res` cells along the scene's longest side (0: automatic -- around
@@ -68,7 +83,20 @@ typedef struct {
  * photos seeing each voxel (uint8); both with the Affine to the mesh's
  * coordinates. 0 or -1. */
 int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const float* conf, const float* images,
-                  int res, float keep, const char* volume, pz_mesh* out);
+                  int res, float keep, const char* volume, const pz_prior* prior, pz_mesh* out);
+/* (prior, NULL for none: where fewer than two views put a surface and none saw
+ * the space empty, the prior's signed distance stands in -- the hidden sides,
+ * the underside, the holes -- coloured from the nearest seen surface) */
+
+/* the object on a table: the table by RANSAC over the mesh's vertices, the
+ * biggest piece standing on it; its frame and its 64^3 surface occupancy;
+ * fig (m->nv bytes, may be NULL) marks its vertices. 0, or -1 when there is no
+ * table or nothing on it */
+int pz_splat_figure(const pz_mesh* m, pz_frame* fr, uint8_t* occ64, uint8_t* fig);
+
+/* the object's silhouette in each view (V x S x S bytes, 0 or 255): its
+ * vertices (fig) projected with the views' cameras, closed, filled, opened */
+void pz_splat_masks(int V, int S, const float* pose, const pz_mesh* m, const uint8_t* fig, uint8_t* masks);
 void pz_mesh_free(pz_mesh* m);
 
 /* clean a mesh in place: the connected pieces with fewer than min_part

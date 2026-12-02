@@ -383,14 +383,196 @@ static int ev_push(evlist* l, const evert* e) {
     return 0;
 }
 
+
+/* ---------------- a shape prior ---------------- */
+
+/* squared distance to the nearest zero of f along one line (Felzenszwalb and
+ * Huttenlocher's lower envelope of parabolas); f: 0 at the features, a large
+ * value elsewhere */
+static void edt1(const float* f, int n, float* d, int* v, float* z) {
+    int k = 0, q;
+
+    v[0] = 0;
+    z[0] = -1e30f;
+    z[1] = 1e30f;
+
+    for (q = 1; q < n; q++) {
+        float s = ((f[q] + (float)q * q) - (f[v[k]] + (float)v[k] * v[k])) / (2.0f * (q - v[k]));
+
+        while (s <= z[k]) { /* z[0] = -inf ends it */
+            k--;
+            s = ((f[q] + (float)q * q) - (f[v[k]] + (float)v[k] * v[k])) / (2.0f * (q - v[k]));
+        }
+
+        k++;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = 1e30f;
+    }
+
+    for (q = 0, k = 0; q < n; q++) {
+        while (z[k + 1] < q) {
+            k++;
+        }
+
+        d[q] = (float)(q - v[k]) * (q - v[k]) + f[v[k]];
+    }
+}
+
+/* the squared distance (in voxels) of every voxel of an N^3 grid to the
+ * nearest voxel with feat set */
+static void edt3(const uint8_t* feat, int N, float* out) {
+    float f[64], d[64], z[65];
+    int v[64], a, b, c;
+    size_t N2 = (size_t)N * N;
+
+    for (a = 0; a < N * N * N; a++) {
+        out[a] = feat[a] ? 0.f : 1e20f;
+    }
+
+    for (a = 0; a < N; a++) {           /* along z */
+        for (b = 0; b < N; b++) {
+            float* r = out + ((size_t)a * N + b) * N;
+
+            memcpy(f, r, N * sizeof(float));
+            edt1(f, N, d, v, z);
+            memcpy(r, d, N * sizeof(float));
+        }
+    }
+
+    for (a = 0; a < N; a++) {           /* along y */
+        for (c = 0; c < N; c++) {
+            for (b = 0; b < N; b++) {
+                f[b] = out[a * N2 + (size_t)b * N + c];
+            }
+
+            edt1(f, N, d, v, z);
+
+            for (b = 0; b < N; b++) {
+                out[a * N2 + (size_t)b * N + c] = d[b];
+            }
+        }
+    }
+
+    for (b = 0; b < N; b++) {           /* along x */
+        for (c = 0; c < N; c++) {
+            for (a = 0; a < N; a++) {
+                f[a] = out[a * N2 + (size_t)b * N + c];
+            }
+
+            edt1(f, N, d, v, z);
+
+            for (a = 0; a < N; a++) {
+                out[a * N2 + (size_t)b * N + c] = d[a];
+            }
+        }
+    }
+}
+
+/* the prior's signed distance (in its voxels) on its 64^3 grid: the surface
+ * occupancy filled (what the outside cannot reach is inside), then the
+ * distance to the other side, half a voxel in from each voxel centre */
+static int prior_sdf(const uint8_t* occ, float* sdf) {
+    const int N = 64, NN = N * N * N;
+    uint8_t* ext = (uint8_t*)calloc(NN, 1), *tmp = (uint8_t*)malloc(NN);
+    int* stack = (int*)malloc(sizeof(int) * NN);
+    float* din = (float*)malloc(sizeof(float) * NN);
+    int top = 0, i;
+
+    if (!ext || !tmp || !stack || !din) {
+        free(ext);
+        free(tmp);
+        free(stack);
+        free(din);
+        return -1;
+    }
+
+    /* the outside: flood from the grid's faces through free voxels */
+    for (i = 0; i < NN; i++) {
+        int x = i / (N * N), y = i / N % N, z = i % N;
+
+        if (!occ[i] && (x == 0 || y == 0 || z == 0 || x == N - 1 || y == N - 1 || z == N - 1)) {
+            ext[i] = 1;
+            stack[top++] = i;
+        }
+    }
+
+    while (top > 0) {
+        int c = stack[--top], x = c / (N * N), y = c / N % N, z = c % N, k;
+        int nb[6] = {x > 0 ? c - N* N : -1, x < N - 1 ? c + N* N : -1, y > 0 ? c - N : -1,
+                     y < N - 1 ? c + N : -1, z > 0 ? c - 1 : -1, z < N - 1 ? c + 1 : -1
+                    };
+
+        for (k = 0; k < 6; k++) {
+            if (nb[k] >= 0 && !ext[nb[k]] && !occ[nb[k]]) {
+                ext[nb[k]] = 1;
+                stack[top++] = nb[k];
+            }
+        }
+    }
+
+    /* outside voxels: their distance to the solid; inside ones: to the outside */
+    for (i = 0; i < NN; i++) {
+        tmp[i] = !ext[i];
+    }
+
+    edt3(tmp, N, sdf);
+    edt3(ext, N, din);
+
+    for (i = 0; i < NN; i++) {
+        sdf[i] = ext[i] ? sqrtf(sdf[i]) - 0.5f : 0.5f - sqrtf(din[i]);
+    }
+
+    free(ext);
+    free(tmp);
+    free(stack);
+    free(din);
+    return 0;
+}
+
+/* the prior's signed distance at a lattice point p (the first camera's frame),
+ * in model units; 0 outside its grid */
+static int prior_at(const pz_prior* pr, const float* sdf, const float* p, float* out) {
+    const pz_frame* fr = &pr->fr;
+    float m[3] = {p[0], p[2], -p[1]}, q[3], g[3], w[3];
+    int i0[3], d, a;
+    float s = 0;
+
+    for (d = 0; d < 3; d++) {
+        q[d] = fr->R[3 * d] * (m[0] - fr->c0[0]) + fr->R[3 * d + 1] * (m[1] - fr->c0[1]) +
+               fr->R[3 * d + 2] * (m[2] - fr->c0[2]) - fr->ctr[d];
+        g[d] = (q[d] * fr->scale + 0.5f) * 64 - 0.5f; /* voxel centres at integers */
+
+        if (g[d] < 0 || g[d] > 63) {
+            return 0;
+        }
+
+        i0[d] = (int)g[d] < 63 ? (int)g[d] : 62;
+        w[d] = g[d] - i0[d];
+    }
+
+    for (a = 0; a < 8; a++) {
+        int x = i0[0] + (a & 1), y = i0[1] + ((a >> 1) & 1), z = i0[2] + (a >> 2);
+        float wt = ((a & 1) ? w[0] : 1 - w[0]) * (((a >> 1) & 1) ? w[1] : 1 - w[1]) * ((a >> 2) ? w[2] : 1 - w[2]);
+
+        s += wt * sdf[(x * 64 + y) * 64 + z];
+    }
+
+    *out = s / (64 * fr->scale); /* voxels to model units */
+    return 1;
+}
+
 int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const float* conf, const float* images,
-                  int res, float keep, const char* volume, pz_mesh* out) {
+                  int res, float keep, const char* volume, const pz_prior* prior,
+                  pz_mesh* out) {
     const size_t P = (size_t)S * S;
     float* w2c = (float*)malloc(sizeof(float) * 12 * V);
     float* kk = (float*)malloc(sizeof(float) * 4 * V);
     uint8_t* ok = (uint8_t*)malloc((size_t)V * P);
     float lo[3], hi[3], cell, trunc, *val = NULL;
     uint8_t* wgt = NULL, *col = NULL; /* 8 bytes a lattice point in all */
+    uint8_t* seen = NULL;             /* with a prior: the colour is a photo's */
+    float* psdf = NULL;               /* the prior's signed distance, 64^3 */
     int nx, ny, nz, z, d, v, rc = -1;
     size_t NP, i;
     evlist* lists = NULL;
@@ -585,6 +767,15 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
         goto done;
     }
 
+    if (prior && prior->occ) {
+        psdf = (float*)malloc(sizeof(float) * 64 * 64 * 64);
+        seen = (uint8_t*)malloc(NP);
+
+        if (!psdf || !seen || prior_sdf(prior->occ, psdf) != 0) {
+            goto done;
+        }
+    }
+
     /* integrate: every lattice point against every view */
     #pragma omp parallel for schedule(dynamic, 1)
 
@@ -596,7 +787,7 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
                 size_t g = ((size_t)z * ny + y) * nx + x;
                 float p[3] = {lo[0] + x * cell, lo[1] + y * cell, lo[2] + z * cell};
                 float sd = 0, sw = 0, c[3] = {0, 0, 0}, cw = 0;
-                int nearv = 0;
+                int nearv = 0, nfree = 0;
 
                 for (vv = 0; vv < V; vv++) {
                     const float* m = w2c + 12 * vv, *k = kk + 4 * vv;
@@ -632,6 +823,7 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
                     sd += sdf > trunc ? 1.0f : sdf / trunc;
                     sw += 1;
                     nearv += sdf < trunc;
+                    nfree += sdf > trunc;
 
                     if (fabsf(sdf) < 0.4f * trunc) { /* the colour: nearer */
                         const float* im = images + (size_t)vv * 3 * P + (size_t)w * S + u;
@@ -653,6 +845,23 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
 
                 wgt[g] = (uint8_t)(sw > 255 ? 255 : sw);
 
+                /* the prior where the photos leave it open: fewer than two put a
+                   surface near and none saw the space empty */
+                if (psdf) {
+                    float pv;
+
+                    seen[g] = cw > 0;
+
+                    if (nearv < 2 && nfree == 0 && prior_at(prior, psdf, p, &pv)) {
+                        pv /= trunc;
+                        val[g] = pv < -1 ? -1 : pv > 1 ? 1 : pv;
+
+                        if (wgt[g] == 0) {
+                            wgt[g] = 1;
+                        }
+                    }
+                }
+
                 for (d = 0; d < 3; d++) {
                     float cc = cw > 0 ? c[d] / cw : 0.5f;
 
@@ -660,6 +869,83 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
                 }
             }
         }
+    }
+
+    /* the prior's surface coloured from the nearest seen one: colours spread
+       through the band around the surface, a cell a round (a voxel coloured
+       in one round is a source from the next) */
+    if (psdf) {
+        size_t* todo = NULL, *fresh = NULL, nt = 0, k;
+        int round;
+
+        for (i = 0; i < NP; i++) {
+            nt += !seen[i] && wgt[i] && fabsf(val[i]) < 1;
+        }
+
+        todo = (size_t*)malloc(sizeof(size_t) * (nt + 1));
+        fresh = (size_t*)malloc(sizeof(size_t) * (nt + 1));
+
+        if (!todo || !fresh) {
+            free(todo);
+            free(fresh);
+            goto done;
+        }
+
+        for (i = 0, nt = 0; i < NP; i++) {
+            if (!seen[i] && wgt[i] && fabsf(val[i]) < 1) {
+                todo[nt++] = i;
+            }
+        }
+
+        for (round = 0; round < 400 && nt > 0; round++) {
+            size_t left = 0, nf = 0;
+
+            for (k = 0; k < nt; k++) {
+                size_t g = todo[k], nb[6];
+                int x = (int)(g % nx), y = (int)(g / nx % ny), zz = (int)(g / ((size_t)nx * ny)), j, cnt = 0;
+                int acc[3] = {0, 0, 0};
+
+                nb[0] = x > 0 ? g - 1 : g;
+                nb[1] = x < nx - 1 ? g + 1 : g;
+                nb[2] = y > 0 ? g - nx : g;
+                nb[3] = y < ny - 1 ? g + nx : g;
+                nb[4] = zz > 0 ? g - (size_t)nx * ny : g;
+                nb[5] = zz < nz - 1 ? g + (size_t)nx * ny : g;
+
+                for (j = 0; j < 6; j++) {
+                    if (nb[j] != g && seen[nb[j]] == 1) {
+                        acc[0] += col[3 * nb[j]];
+                        acc[1] += col[3 * nb[j] + 1];
+                        acc[2] += col[3 * nb[j] + 2];
+                        cnt++;
+                    }
+                }
+
+                if (cnt) {
+                    for (j = 0; j < 3; j++) {
+                        col[3 * g + j] = (uint8_t)((acc[j] + cnt / 2) / cnt);
+                    }
+
+                    seen[g] = 2;
+                    fresh[nf++] = g;
+                } else {
+                    todo[left++] = g;
+                }
+            }
+
+            if (nf == 0) {
+                break;
+            }
+
+            for (k = 0; k < nf; k++) {
+                seen[fresh[k]] = 1;
+            }
+
+            nt = left;
+        }
+
+        free(todo);
+        free(fresh);
     }
 
     if (volume && *volume) {
@@ -916,6 +1202,7 @@ int pz_splat_mesh(int V, int S, const float* pose, const float* depth, const flo
 
         out->nv = (int)nv;
         out->nf = (int)(total / 3);
+        out->cell = cell;
         free(all);
         free(uniq);
     }
@@ -943,6 +1230,8 @@ done:
     free(val);
     free(wgt);
     free(col);
+    free(seen);
+    free(psdf);
     return rc;
 }
 
@@ -1479,4 +1768,476 @@ done:
     free(adj);
     free(tmp);
     return rc;
+}
+
+/* ---------------- the object on the table ---------------- */
+
+/* the eigenvector of a symmetric 3 x 3 matrix with the smallest eigenvalue (Jacobi) */
+static void eig3_min(const double* A0, double* vec) {
+    double A[9], V[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    int it, p, q, r, best = 0;
+
+    memcpy(A, A0, sizeof(A));
+
+    for (it = 0; it < 50; it++) {
+        double off = fabs(A[1]) + fabs(A[2]) + fabs(A[5]);
+
+        if (off < 1e-15) {
+            break;
+        }
+
+        for (p = 0; p < 2; p++) {
+            for (q = p + 1; q < 3; q++) {
+                double apq = A[3 * p + q], th, t, c, s;
+
+                if (fabs(apq) < 1e-30) {
+                    continue;
+                }
+
+                th = (A[3 * q + q] - A[3 * p + p]) / (2 * apq);
+                t = (th >= 0 ? 1 : -1) / (fabs(th) + sqrt(th * th + 1));
+                c = 1 / sqrt(t * t + 1);
+                s = t * c;
+
+                for (r = 0; r < 3; r++) { /* A = J^T A J */
+                    double arp = A[3 * r + p], arq = A[3 * r + q];
+
+                    A[3 * r + p] = c * arp - s * arq;
+                    A[3 * r + q] = s * arp + c * arq;
+                }
+
+                for (r = 0; r < 3; r++) {
+                    double apr = A[3 * p + r], aqr = A[3 * q + r];
+
+                    A[3 * p + r] = c * apr - s * aqr;
+                    A[3 * q + r] = s * apr + c * aqr;
+                }
+
+                for (r = 0; r < 3; r++) {
+                    double vrp = V[3 * r + p], vrq = V[3 * r + q];
+
+                    V[3 * r + p] = c * vrp - s * vrq;
+                    V[3 * r + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+
+    for (p = 1; p < 3; p++) {
+        if (A[4 * p] < A[4 * best]) {
+            best = p;
+        }
+    }
+
+    for (r = 0; r < 3; r++) {
+        vec[r] = V[3 * r + best];
+    }
+}
+
+static int cmp_flt(const void* a, const void* b) {
+    float x = *(const float*)a, y = *(const float*)b;
+    return x < y ? -1 : x > y;
+}
+
+int pz_splat_figure(const pz_mesh* m, pz_frame* fr, uint8_t* occ64, uint8_t* fig) {
+    const float cell = m->cell > 0 ? m->cell : 0.002f, th = 3 * cell, above = 4 * cell;
+    int nv = m->nv, i, it, best = 0, *par = NULL, *cnt = NULL, root = -1, nfig = 0, d;
+    int stride = nv > 20000 ? nv / 20000 : 1;
+    double n[3] = {0, 0, 1}, c0[3] = {0, 0, 0}, C[9] = {0};
+    float* h = NULL, lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    uint32_t rng = 12345;
+    uint8_t* isfig = NULL;
+    int rc = -1, ninl = 0;
+
+    if (nv < 100 || m->nf < 100) {
+        return -1;
+    }
+
+    /* 1. the table: the plane through three vertices with the most vertices
+       near it (a sample of them), 400 tries */
+    for (it = 0; it < 400; it++) {
+        const float* a, *b, *c;
+        double u[3], w[3], nn[3], len;
+        int k = 0, j;
+
+        rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5;
+        a = m->v + 3 * (rng % nv);
+        rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5;
+        b = m->v + 3 * (rng % nv);
+        rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5;
+        c = m->v + 3 * (rng % nv);
+
+        for (d = 0; d < 3; d++) {
+            u[d] = b[d] - a[d];
+            w[d] = c[d] - a[d];
+        }
+
+        nn[0] = u[1] * w[2] - u[2] * w[1];
+        nn[1] = u[2] * w[0] - u[0] * w[2];
+        nn[2] = u[0] * w[1] - u[1] * w[0];
+        len = sqrt(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]);
+
+        if (len < 1e-12) {
+            continue;
+        }
+
+        for (j = 0; j < nv; j += stride) {
+            const float* p = m->v + 3 * j;
+
+            k += fabs(((p[0] - a[0]) * nn[0] + (p[1] - a[1]) * nn[1] + (p[2] - a[2]) * nn[2]) / len) < th;
+        }
+
+        if (k > best) {
+            best = k;
+
+            for (d = 0; d < 3; d++) {
+                n[d] = nn[d] / len;
+                c0[d] = a[d];
+            }
+        }
+    }
+
+    /* refined: the plane of all the vertices near it (least squares) */
+    {
+        double mean[3] = {0, 0, 0};
+
+        for (i = 0; i < nv; i++) {
+            const float* p = m->v + 3 * i;
+
+            if (fabs((p[0] - c0[0]) * n[0] + (p[1] - c0[1]) * n[1] + (p[2] - c0[2]) * n[2]) < th) {
+                for (d = 0; d < 3; d++) {
+                    mean[d] += p[d];
+                }
+
+                ninl++;
+            }
+        }
+
+        if (ninl < nv / 20) { /* no table to speak of */
+            return -1;
+        }
+
+        for (d = 0; d < 3; d++) {
+            mean[d] /= ninl;
+        }
+
+        for (i = 0; i < nv; i++) {
+            const float* p = m->v + 3 * i;
+
+            if (fabs((p[0] - c0[0]) * n[0] + (p[1] - c0[1]) * n[1] + (p[2] - c0[2]) * n[2]) < th) {
+                double q[3] = {p[0] - mean[0], p[1] - mean[1], p[2] - mean[2]};
+                int r, s2;
+
+                for (r = 0; r < 3; r++) {
+                    for (s2 = 0; s2 < 3; s2++) {
+                        C[3 * r + s2] += q[r] * q[s2];
+                    }
+                }
+            }
+        }
+
+        eig3_min(C, n);
+        memcpy(c0, mean, sizeof(c0));
+    }
+
+    h = (float*)malloc(sizeof(float) * nv);
+    par = (int*)malloc(sizeof(int) * nv);
+    cnt = (int*)calloc(nv, sizeof(int));
+    isfig = (uint8_t*)calloc(nv, 1);
+
+    if (!h || !par || !cnt || !isfig) {
+        goto done;
+    }
+
+    /* up: the side most of what is off the table is on */
+    {
+        float* off = (float*)malloc(sizeof(float) * nv);
+        int no = 0;
+
+        if (!off) {
+            goto done;
+        }
+
+        for (i = 0; i < nv; i++) {
+            const float* p = m->v + 3 * i;
+
+            h[i] = (float)((p[0] - c0[0]) * n[0] + (p[1] - c0[1]) * n[1] + (p[2] - c0[2]) * n[2]);
+
+            if (fabsf(h[i]) >= th) {
+                off[no++] = h[i];
+            }
+        }
+
+        if (no > 0) {
+            qsort(off, no, sizeof(float), cmp_flt);
+
+            if (off[no / 2] < 0) {
+                for (d = 0; d < 3; d++) {
+                    n[d] = -n[d];
+                }
+
+                for (i = 0; i < nv; i++) {
+                    h[i] = -h[i];
+                }
+            }
+        }
+
+        free(off);
+    }
+
+    /* 2. the object: the biggest piece of the mesh above the table */
+    for (i = 0; i < nv; i++) {
+        par[i] = i;
+    }
+
+    for (i = 0; i < m->nf; i++) {
+        const int32_t* f = m->f + 3 * i;
+
+        if (h[f[0]] > above && h[f[1]] > above && h[f[2]] > above) {
+            int a = uf_find(par, f[0]), b = uf_find(par, f[1]), c = uf_find(par, f[2]);
+
+            par[b] = a;
+            par[uf_find(par, c)] = a;
+        }
+    }
+
+    for (i = 0; i < nv; i++) {
+        if (h[i] > above) {
+            int r = uf_find(par, i);
+
+            if (++cnt[r] > nfig) {
+                nfig = cnt[r];
+                root = r;
+            }
+        }
+    }
+
+    if (root < 0 || nfig < 500) {
+        goto done;
+    }
+
+    for (i = 0; i < nv; i++) {
+        isfig[i] = h[i] > above && uf_find(par, i) == root;
+    }
+
+    /* 3. its frame: z the table's normal, x across the first camera's view */
+    {
+        double z[3] = {n[0], n[1], n[2]}, y0[3] = {0, 1, 0}, x[3], y[3], len;
+
+        if (fabs(z[1]) > 0.99) { /* looking straight down: another reference */
+            y0[0] = 1;
+            y0[1] = 0;
+        }
+
+        x[0] = y0[1] * z[2] - y0[2] * z[1];
+        x[1] = y0[2] * z[0] - y0[0] * z[2];
+        x[2] = y0[0] * z[1] - y0[1] * z[0];
+        len = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+
+        for (d = 0; d < 3; d++) {
+            x[d] /= len;
+        }
+
+        y[0] = z[1] * x[2] - z[2] * x[1];
+        y[1] = z[2] * x[0] - z[0] * x[2];
+        y[2] = z[0] * x[1] - z[1] * x[0];
+
+        for (d = 0; d < 3; d++) {
+            fr->R[d] = (float)x[d];
+            fr->R[3 + d] = (float)y[d];
+            fr->R[6 + d] = (float)z[d];
+            fr->c0[d] = (float)c0[d];
+        }
+    }
+
+    for (i = 0; i < nv; i++) {
+        if (isfig[i]) {
+            const float* p = m->v + 3 * i;
+
+            for (d = 0; d < 3; d++) {
+                float q = fr->R[3 * d] * (p[0] - fr->c0[0]) + fr->R[3 * d + 1] * (p[1] - fr->c0[1]) +
+                          fr->R[3 * d + 2] * (p[2] - fr->c0[2]);
+
+                lo[d] = fminf(lo[d], q);
+                hi[d] = fmaxf(hi[d], q);
+            }
+        }
+    }
+
+    lo[2] = 0; /* standing on the table */
+
+    for (d = 0; d < 3; d++) {
+        fr->ctr[d] = 0.5f * (lo[d] + hi[d]);
+    }
+
+    fr->scale = 0.98f / fmaxf(hi[0] - lo[0], fmaxf(hi[1] - lo[1], hi[2] - lo[2]));
+
+    /* 4. its surface occupancy */
+    memset(occ64, 0, 64 * 64 * 64);
+
+    for (i = 0; i < nv; i++) {
+        if (isfig[i]) {
+            const float* p = m->v + 3 * i;
+            int g[3];
+
+            for (d = 0; d < 3; d++) {
+                float q = fr->R[3 * d] * (p[0] - fr->c0[0]) + fr->R[3 * d + 1] * (p[1] - fr->c0[1]) +
+                          fr->R[3 * d + 2] * (p[2] - fr->c0[2]) - fr->ctr[d];
+
+                g[d] = (int)floorf((q * fr->scale + 0.5f) * 64);
+                g[d] = g[d] < 0 ? 0 : g[d] > 63 ? 63 : g[d];
+            }
+
+            occ64[(g[0] * 64 + g[1]) * 64 + g[2]] = 1;
+        }
+    }
+
+    if (fig) {
+        memcpy(fig, isfig, nv);
+    }
+
+    if (getenv("PZ_AI_VERBOSE")) {
+        int no = 0;
+
+        for (i = 0; i < 64 * 64 * 64; i++) {
+            no += occ64[i];
+        }
+
+        fprintf(stderr, "[splat] the table: %d of %d vertices; the object: %d vertices, %.3f x %.3f x %.3f, %d voxels of 64^3\n",
+                ninl, nv, nfig, hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], no);
+    }
+
+    rc = 0;
+done:
+    free(h);
+    free(par);
+    free(cnt);
+    free(isfig);
+    return rc;
+}
+
+/* one round of 3 x 3 dilation (grow 1) or erosion (grow 0) of an S x S mask */
+static void morph(uint8_t* a, uint8_t* tmp, int S, int grow) {
+    int x, y, dx, dy;
+
+    for (y = 0; y < S; y++) {
+        for (x = 0; x < S; x++) {
+            int on = grow ? 0 : 1;
+
+            for (dy = -1; dy <= 1; dy++) {
+                for (dx = -1; dx <= 1; dx++) {
+                    int xx = x + dx, yy = y + dy, v = xx >= 0 && yy >= 0 && xx < S && yy < S ? a[yy * S + xx] : 0;
+
+                    if (grow && v) {
+                        on = 1;
+                    }
+
+                    if (!grow && !v) {
+                        on = 0;
+                    }
+                }
+            }
+
+            tmp[y * S + x] = (uint8_t)on;
+        }
+    }
+
+    memcpy(a, tmp, (size_t)S * S);
+}
+
+void pz_splat_masks(int V, int S, const float* pose, const pz_mesh* m, const uint8_t* fig, uint8_t* masks) {
+    float* w2c = (float*)malloc(sizeof(float) * 12 * V), *kk = (float*)malloc(sizeof(float) * 4 * V);
+    uint8_t* a = (uint8_t*)malloc((size_t)S * S), *tmp = (uint8_t*)malloc((size_t)S * S);
+    int* stack = (int*)malloc(sizeof(int) * S * S);
+    int v, i, k;
+
+    memset(masks, 0, (size_t)V * S * S);
+
+    if (!w2c || !kk || !a || !tmp || !stack) {
+        goto done;
+    }
+
+    pz_splat_cameras(V, S, pose, w2c, kk);
+
+    for (v = 0; v < V; v++) {
+        const float* M = w2c + 12 * v, *K = kk + 4 * v;
+        int top = 0;
+
+        memset(a, 0, (size_t)S * S);
+
+        for (i = 0; i < m->nv; i++) {
+            if (fig[i]) {
+                /* the mesh's (x, z, -y) back to the first camera's frame */
+                float p[3] = {m->v[3 * i], -m->v[3 * i + 2], m->v[3 * i + 1]};
+                float cx = M[0] * p[0] + M[1] * p[1] + M[2] * p[2] + M[3];
+                float cy = M[4] * p[0] + M[5] * p[1] + M[6] * p[2] + M[7];
+                float cz = M[8] * p[0] + M[9] * p[1] + M[10] * p[2] + M[11];
+                long u, w;
+
+                if (cz <= 1e-6f) {
+                    continue;
+                }
+
+                u = lrintf(K[0] * cx / cz + K[2]);
+                w = lrintf(K[1] * cy / cz + K[3]);
+
+                if (u >= 0 && w >= 0 && u < S && w < S) {
+                    a[w * S + u] = 1;
+                }
+            }
+        }
+
+        /* closed (4), the holes filled (what the border cannot reach), opened (1) */
+        for (k = 0; k < 4; k++) {
+            morph(a, tmp, S, 1);
+        }
+
+        for (k = 0; k < 4; k++) {
+            morph(a, tmp, S, 0);
+        }
+
+        memset(tmp, 0, (size_t)S * S);
+
+        for (i = 0; i < S; i++) {
+            int e[4] = {i, (S - 1)* S + i, i * S, i* S + S - 1};
+
+            for (k = 0; k < 4; k++) {
+                if (!a[e[k]] && !tmp[e[k]]) {
+                    tmp[e[k]] = 1;
+                    stack[top++] = e[k];
+                }
+            }
+        }
+
+        while (top > 0) {
+            int c = stack[--top], x = c % S, y = c / S, nb[4] = {x > 0 ? c - 1 : -1, x < S - 1 ? c + 1 : -1,
+                                                                 y > 0 ? c - S : -1, y < S - 1 ? c + S : -1
+                                                                };
+
+            for (k = 0; k < 4; k++) {
+                if (nb[k] >= 0 && !a[nb[k]] && !tmp[nb[k]]) {
+                    tmp[nb[k]] = 1;
+                    stack[top++] = nb[k];
+                }
+            }
+        }
+
+        for (i = 0; i < S * S; i++) {
+            a[i] = !tmp[i];
+        }
+
+        morph(a, tmp, S, 0);
+        morph(a, tmp, S, 1);
+
+        for (i = 0; i < S * S; i++) {
+            masks[(size_t)v * S * S + i] = a[i] ? 255 : 0;
+        }
+    }
+
+done:
+    free(w2c);
+    free(kk);
+    free(a);
+    free(tmp);
+    free(stack);
 }

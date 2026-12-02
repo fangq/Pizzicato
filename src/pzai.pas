@@ -33,17 +33,24 @@ function pz_ai_run_tiled(h: Ppz_ai; img, out_: Ppz_image;
   overlap, rx, ry, rw, rh: cint; cb: Tpz_ai_progress; user: Pointer): cint;
   cdecl; external;
 { 3-D from photos (AnySplat): n photos -> 3-D Gaussians (.ply) and a mesh
-  (JMesh .bmsh / .jmsh); nil skips an output (core/pzai.h) }
+  (JMesh .bmsh / .jmsh); nil skips an output; trellis (nil: none) the folder
+  of TRELLIS's models, which then fill in the hidden sides (core/pzai.h) }
 function pz_ai_splat_make(backbone, heads: PAnsiChar; device: cint;
   photos: Ppz_image; n: cint; ply, mesh, volume: PAnsiChar; res, smooth: cint;
-  cb: Tpz_ai_progress; user: Pointer; info: PAnsiChar; infolen: cint): cint;
-  cdecl; external;
+  trellis: PAnsiChar; cb: Tpz_ai_progress; user: Pointer; info: PAnsiChar;
+  infolen: cint): cint; cdecl; external;
 
 const
   { the 3-D bundle's models, in PzAIModelDir }
   SPLAT_BACKBONE_FILE = 'anysplat_backbone.mnn';
   SPLAT_HEADS_FILE = 'anysplat_heads.mnn';
   SPLAT_MAX_PHOTOS = 32;
+  { TRELLIS's stage 1 (the coarse shape), in PzAIModelDir }
+  TRELLIS_FILES: array[0..3] of string = ('trellis_dino.mnn', 'trellis_flow.mnn',
+    'trellis_ssenc.mnn', 'trellis_ssdec.mnn');
+
+{ TRELLIS's models are in PzAIModelDir }
+function PzTrellisReady: Boolean;
 
 type
   TPzBoolArray = array of Boolean;
@@ -321,6 +328,16 @@ type
 function PzAIAvailable: Boolean;
 begin
   Result := pz_ai_available <> 0;
+end;
+
+function PzTrellisReady: Boolean;
+var
+  f: string;
+begin
+  Result := True;
+  for f in TRELLIS_FILES do
+    if not FileExists(PzAIModelDir + '/' + f) then
+      Exit(False);
 end;
 
 function PzAIModelDir: string;

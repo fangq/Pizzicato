@@ -5123,6 +5123,7 @@ type
     Rotates: array of Integer;
     OutMesh, OutPly, OutVol: string;
     Smooth: Integer;
+    Complete: Boolean;
     RC, Step, Steps: Integer;
     Info, Err: string;
     procedure Execute; override;
@@ -5179,6 +5180,7 @@ begin
       IfThen(GetEnvironmentVariable('PZ_AI_DEVICE') = 'cpu', PZ_AI_CPU, PZ_AI_OPENCL),
       @Img[0], n, PAnsiChar(Pointer(OutPly)), PAnsiChar(Pointer(OutMesh)),
       PAnsiChar(Pointer(OutVol)), 0, Smooth,
+      PAnsiChar(Pointer(IfThen(Complete, PzAIModelDir, ''))),
       @SplatProgress, Self, @Buf[0], SizeOf(Buf));
     Info := StrPas(PAnsiChar(@Buf[0]));
     if RC <> 0 then
@@ -5225,14 +5227,14 @@ var
   F: TForm;
   Lbl: TLabel;
   R, RS: TRadioGroup;
-  Cb, CbV: TCheckBox;
+  Cb, CbV, CbT: TCheckBox;
   B1, B2: TButton;
   SD: TSaveDialog;
   T: TSplatThread;
   i: Integer;
   Names: TStringList;
   Base, Ext: string;
-  Ply, Vol: Boolean;
+  Ply, Vol, Fill: Boolean;
   Sm: Integer;
 begin
   if FSplatBusy then
@@ -5265,7 +5267,7 @@ begin
     try
       F.Caption := Format('3-D model from %d photos', [L.Count]);
       F.Width := 460;
-      F.Height := 360;
+      F.Height := 388;
       F.Position := poOwnerFormCenter;
       Lbl := TLabel.Create(F);
       Lbl.Parent := F;
@@ -5306,15 +5308,27 @@ begin
       CbV.SetBounds(14, 266, 436, 24);
       CbV.Caption := 'Also save the distance volume and its weights (.bnii, JNIfTI)';
       CbV.Checked := False;
+      { TRELLIS: the object on the table refined, its hidden sides filled }
+      CbT := TCheckBox.Create(F);
+      CbT.Parent := F;
+      CbT.SetBounds(14, 292, 436, 24);
+      CbT.Caption := 'Fill in the hidden sides of the object on the table (TRELLIS)';
+      CbT.Enabled := PzTrellisReady;
+      CbT.Checked := False;
+      if not CbT.Enabled then
+        CbT.Hint := 'TRELLIS''s models are not in ' + PzAIModelDir
+      else
+        CbT.Hint := 'About a minute more on a fast GPU, several on a slower one';
+      CbT.ShowHint := True;
       B1 := TButton.Create(F);
       B1.Parent := F;
-      B1.SetBounds(270, 314, 84, 30);
+      B1.SetBounds(270, 342, 84, 30);
       B1.Caption := 'Save As…';
       B1.ModalResult := mrOk;
       B1.Default := True;
       B2 := TButton.Create(F);
       B2.Parent := F;
-      B2.SetBounds(364, 314, 84, 30);
+      B2.SetBounds(364, 342, 84, 30);
       B2.Caption := 'Cancel';
       B2.ModalResult := mrCancel;
       B2.Cancel := True;
@@ -5323,6 +5337,7 @@ begin
       Ext := IfThen(R.ItemIndex = 0, '.bmsh', '.jmsh');
       Ply := Cb.Checked;
       Vol := CbV.Checked;
+      Fill := CbT.Enabled and CbT.Checked;
       Sm := IfThen(RS.ItemIndex = 0, 0, IfThen(RS.ItemIndex = 1, 10, 30));
     finally
       F.Free;
@@ -5363,6 +5378,7 @@ begin
     end;
     T.OutMesh := Base;
     T.Smooth := Sm;
+    T.Complete := Fill;
     if Ply then
       T.OutPly := ChangeFileExt(Base, '.ply');
     if Vol then

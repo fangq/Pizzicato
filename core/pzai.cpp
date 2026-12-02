@@ -2546,7 +2546,7 @@ static double splat_now() {
 
 extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
                                 const char* ply, const char* mesh, const char* volume, int res, int smooth,
-                                pz_ai_progress cb, void* user,
+                                const char* trellis, pz_ai_progress cb, void* user,
                                 char* info, int infolen) {
     const int S = 448;
     const size_t P = (size_t)S * S;
@@ -2678,6 +2678,7 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
     }
 
     int ng = 0, nv = 0, nf = 0;
+    std::string tr_note;
 
     /* for working on the mesh without the network: the raw arrays */
     if (const char* dd = getenv("PZ_SPLAT_DUMP")) {
@@ -2715,8 +2716,106 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
         size_t L = mesh ? strlen(mesh) : 0;
         int bin = L > 5 && !strcmp(mesh + L - 5, ".bmsh");
 
-        if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, volume, &m) != 0) {
+        if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, volume, NULL, &m) != 0) {
             return fail(volume && *volume ? "cannot build the mesh or write the volume" : "cannot build the mesh");
+        }
+
+        /* TRELLIS: the object on the table refined from its views, its shape
+           then filling in what the photos left open */
+        if (trellis && *trellis) {
+            pz_frame fr;
+            std::vector<uint8_t> occ0(64 * 64 * 64), occ1(64 * 64 * 64), fig(m.nv);
+
+            if (pz_splat_figure(&m, &fr, occ0.data(), fig.data()) != 0) {
+                tr_note = "no object standing on a table for TRELLIS";
+            } else {
+                std::vector<uint8_t> m448((size_t)n * P);
+                std::vector<pz_image> vw(n);
+                std::vector<std::vector<uint8_t>> mk(n);
+                std::vector<const unsigned char*> mp(n);
+                char tinfo[256] = "";
+                int e = 0;
+
+                pz_splat_masks(n, S, pose.data(), &m, fig.data(), m448.data());
+
+                /* each view: the photo's middle square (what AnySplat saw), at
+                   most 1024 pixels; the mask scaled to it */
+                for (int v = 0; v < n && e == 0; v++) {
+                    const pz_image* im = photos + v;
+                    int side = std::min(im->w, im->h), x0 = (im->w - side) / 2, y0 = (im->h - side) / 2;
+                    pz_image sq = {side, side, (uint32_t*)malloc(sizeof(uint32_t) * side * side)};
+
+                    if (!sq.px) {
+                        e = -1;
+                        break;
+                    }
+
+                    for (int y = 0; y < side; y++) {
+                        memcpy(sq.px + (size_t)y * side, im->px + (size_t)(y + y0) * im->w + x0, sizeof(uint32_t) * side);
+                    }
+
+                    if (side > 1024) {
+                        pz_image r = {0, 0, NULL};
+
+                        e = pz_resize(&sq, 1024, 1024, &r);
+                        pz_free(&sq);
+                        sq = r;
+                    }
+
+                    vw[v] = sq;
+                    mk[v].resize((size_t)sq.w * sq.h);
+
+                    for (int y = 0; y < sq.h; y++) {
+                        float fy = (y + 0.5f) * S / sq.h - 0.5f;
+                        int iy = std::max(0, std::min(S - 2, (int)floorf(fy)));
+                        float wy = std::max(0.f, std::min(1.f, fy - iy));
+
+                        for (int x = 0; x < sq.w; x++) {
+                            float fx = (x + 0.5f) * S / sq.w - 0.5f;
+                            int ix = std::max(0, std::min(S - 2, (int)floorf(fx)));
+                            float wx = std::max(0.f, std::min(1.f, fx - ix));
+                            const uint8_t* q = m448.data() + (size_t)v * P + (size_t)iy * S + ix;
+                            float a = (1 - wy) * ((1 - wx) * q[0] + wx * q[1]) + wy * ((1 - wx) * q[S] + wx * q[S + 1]);
+
+                            mk[v][(size_t)y * sq.w + x] = a > 127 ? 255 : 0;
+                        }
+                    }
+
+                    mp[v] = mk[v].data();
+                }
+
+                if (e == 0) {
+                    e = pz_ai_trellis_coarse(trellis, device, vw.data(), mp.data(), n, occ0.data(), 0.5f, 7.5f, 25, 1, nullptr,
+                                             occ1.data(), nullptr, nullptr, nullptr, tinfo, sizeof(tinfo));
+                }
+
+                for (pz_image& q : vw) {
+                    pz_free(&q);
+                }
+
+                if (e == 0) {
+                    pz_prior pr;
+                    pz_mesh m2;
+
+                    pr.fr = fr;
+                    pr.occ = occ1.data();
+
+                    if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, volume, &pr, &m2) == 0) {
+                        pz_mesh_free(&m);
+                        m = m2;
+                        tr_note = std::string("TRELLIS ") + tinfo;
+                    } else {
+                        tr_note = "TRELLIS: cannot build the mesh with its shape";
+                    }
+                } else {
+                    tr_note = std::string("TRELLIS failed: ") + g_err;
+                    g_err.clear();
+                }
+            }
+
+            if (getenv("PZ_AI_VERBOSE")) {
+                fprintf(stderr, "[splat] %s\n", tr_note.c_str());
+            }
         }
 
         if (!mesh || !*mesh) {
@@ -2763,6 +2862,10 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
 
         if (device != PZ_AI_CPU && where.find("cpu") != std::string::npos) {
             where += ": the GPU was busy or too small";
+        }
+
+        if (!tr_note.empty()) {
+            what += "; " + tr_note;
         }
 
         snprintf(info, (size_t)infolen, "%d photos (%s): %s", n, where.c_str(), what.c_str());

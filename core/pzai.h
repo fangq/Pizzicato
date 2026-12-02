@@ -130,8 +130,11 @@ int  pz_ai_caption(pz_ai* h, const pz_image* img, char* text, int max);
  * 0, 1 when cancelled, negative on error. */
 int  pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
                       const char* ply, const char* mesh, const char* volume, int res, int smooth,
-                      pz_ai_progress cb, void* user,
+                      const char* trellis, pz_ai_progress cb, void* user,
                       char* info, int infolen);
+/* (trellis, NULL for none: TRELLIS's models (see pz_ai_trellis_coarse); the
+ * object standing on a table then gets its hidden sides from TRELLIS, which
+ * refines AnySplat's shape of it seen in the photos) */
 
 /* TRELLIS (TRELLIS-image-large, MIT), stage 1: the coarse shape of the object
  * the views show, as a 64^3 occupancy in TRELLIS's frame (the object centred
