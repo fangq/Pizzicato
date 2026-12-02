@@ -176,9 +176,16 @@ static std::string cache_file(const char* model, const char* backend) {
            (bf ? std::string("-b") + bf : "") + ".cache";
 }
 
+/* MNN's Interpreter::GPU_TENSOR_CORES (NeuroJSON/MNN pz-fast-weight-pack): by value, so this
+   builds against an MNN without it, which ignores the hint */
+static const int PZ_MNN_GPU_TENSOR_CORES = 19;
+
 /* build the session on one backend; false (and the interpreter untouched
- * for a retry) when this backend cannot run the model */
-static bool make_session(pz_ai* h, const char* model, int device, int tile, int threads) {
+ * for a retry) when this backend cannot run the model. tc: let MNN run the
+ * 1x1 convolutions and attention on NVIDIA's tensor cores (fp16 operands, fp32
+ * sums) -- only for models made for fp16 (TRELLIS's transformers): on others
+ * it can be too coarse (AnySplat's object came out half its size) */
+static bool make_session(pz_ai* h, const char* model, int device, int tile, int threads, bool tc) {
     MNN::ScheduleConfig cfg;
     bool gpu = device == PZ_AI_OPENCL || device == PZ_AI_VULKAN;
     cfg.type = device == PZ_AI_OPENCL ? MNN_FORWARD_OPENCL :
@@ -241,6 +248,10 @@ static bool make_session(pz_ai* h, const char* model, int device, int tile, int 
         if (!cf.empty()) {
             h->net->setCacheFile(cf.c_str());
         }
+    }
+
+    if (tc && device == PZ_AI_OPENCL) {
+        h->net->setSessionHint((MNN::Interpreter::HintMode)PZ_MNN_GPU_TENSOR_CORES, 1);
     }
 
     h->sess = h->net->createSession(cfg);
@@ -325,7 +336,7 @@ static bool make_session(pz_ai* h, const char* model, int device, int tile, int 
     return true;
 }
 
-extern "C" int pz_ai_open(const char* model, int device, int tile, int threads, pz_ai** out) {
+static int ai_open(const char* model, int device, int tile, int threads, bool tc, pz_ai** out) {
     quiet_init();
     *out = nullptr;
     g_err.clear();
@@ -358,7 +369,7 @@ extern "C" int pz_ai_open(const char* model, int device, int tile, int threads, 
         return fail(std::string("cannot load model ") + model);
     }
 
-    if (!make_session(h.get(), model, device, tile, threads)) {
+    if (!make_session(h.get(), model, device, tile, threads, tc)) {
         if (device == PZ_AI_CPU) {
             return fail(g_err.empty() ? "cannot create an MNN session" : g_err);
         }
@@ -366,13 +377,17 @@ extern "C" int pz_ai_open(const char* model, int device, int tile, int threads, 
         /* the GPU cannot run it: fall back to the CPU */
         h->net.reset(MNN::Interpreter::createFromFile(model), MNN::Interpreter::destroy);
 
-        if (!h->net || !make_session(h.get(), model, PZ_AI_CPU, tile, threads)) {
+        if (!h->net || !make_session(h.get(), model, PZ_AI_CPU, tile, threads, false)) {
             return fail(g_err.empty() ? "cannot create an MNN session" : g_err);
         }
     }
 
     *out = h.release();
     return 0;
+}
+
+extern "C" int pz_ai_open(const char* model, int device, int tile, int threads, pz_ai** out) {
+    return ai_open(model, device, tile, threads, false, out);
 }
 
 extern "C" void pz_ai_close(pz_ai* h) {
@@ -3073,8 +3088,11 @@ static int tr_run(pz_ai* h, const std::vector<tr_in>& ins, const char* oname, fl
 /* open a model on the GPU when it has mb free, else on the CPU */
 static int tr_open(const std::string& path, int device, long mb, pz_ai** h, std::string& be) {
     int dev = device != PZ_AI_CPU && gpu_has_mb(mb) ? device : PZ_AI_CPU;
+    /* the flow transformers and the mesh decoder: TRELLIS runs them in fp16 itself */
+    const bool tc = path.find("trellis_flow") != std::string::npos || path.find("trellis_slat") != std::string::npos ||
+                    path.find("trellis_sdec") != std::string::npos;
 
-    if (pz_ai_open(path.c_str(), dev, -1, 0, h) != 0) {
+    if (ai_open(path.c_str(), dev, -1, 0, tc, h) != 0) {
         return -1;
     }
 

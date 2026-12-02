@@ -208,6 +208,10 @@ case "$OS_NAME" in
     MINGW*|MSYS*|CYGWIN*) CMAKE_FLAGS+=(-DMNN_WIN_RUNTIME_MT=ON) ;;
 esac
 
+# The fused Attention op (its shape inference, OpenCL's flash attention) is
+# needed by TRELLIS's flow models (converted with --transformerFuse), not
+# only by MNN-LLM.
+CMAKE_FLAGS+=(-DMNN_SUPPORT_TRANSFORMER_FUSE=ON)
 if [[ "$MNN_OPENCL" == "1" ]]; then
     CMAKE_FLAGS+=(-DMNN_OPENCL=ON)
 fi
@@ -215,11 +219,11 @@ if [[ "$MNN_VULKAN" == "1" ]]; then
     CMAKE_FLAGS+=(-DMNN_VULKAN=ON -DMNN_VULKAN_IMAGE=OFF)
 fi
 if [[ "$MNN_LLM" == "1" ]]; then
-    # LLM + vision-language (omni) runtime, int4/int8 weight kernels, the
-    # fused attention ops, and MNN's small cv/imgcodecs used by the vision
+    # LLM + vision-language (omni) runtime, int4/int8 weight kernels, and
+    # MNN's small cv/imgcodecs used by the vision
     # preprocessing. All folded into libMNN (SEP_BUILD=OFF).
     CMAKE_FLAGS+=(-DMNN_BUILD_LLM=ON -DMNN_BUILD_LLM_OMNI=ON -DMNN_LOW_MEMORY=ON
-                  -DMNN_CPU_WEIGHT_DEQUANT_GEMM=ON -DMNN_SUPPORT_TRANSFORMER_FUSE=ON
+                  -DMNN_CPU_WEIGHT_DEQUANT_GEMM=ON
                   -DMNN_BUILD_OPENCV=ON -DMNN_IMGCODECS=ON)
 fi
 

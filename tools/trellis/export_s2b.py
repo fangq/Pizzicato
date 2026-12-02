@@ -59,7 +59,6 @@ def tables(c64):
     kmask = np.zeros((1, 1, 1, Mp), np.float32); kmask[..., M:] = -1e9
     return dict(nbr64=nbr64, down=down, cnt=cnt, up=up, nbr32=nbr32, pos32=pos32, kmask=kmask), N, Np, M, Mp, c32
 
-QK = 4    # the queries in QK equal chunks, their size following the input (Mp: a multiple of 8)
 class GFlow(nn.Module):
     def __init__(s, m):
         super().__init__(); s.m = m
@@ -106,14 +105,18 @@ class GFlow(nn.Module):
     def rms(norm, x):  # [1, L, H, D]
         return F.normalize(x, dim=-1) * norm.gamma * norm.scale
     def attn(s, q, k, v, kmask=None):   # [1, L, H, D] -> [1, L, H*D]
-        q, k, v = q.permute(0, 2, 1, 3), k.permute(0, 2, 1, 3), v.permute(0, 2, 1, 3)
-        sc = 1 / math.sqrt(q.shape[-1]); kt = k.transpose(-2, -1); outs = []
-        for qs in q.unflatten(2, (QK, -1)).unbind(2):
-            a = qs @ kt * sc
-            if kmask is not None: a = a + kmask
-            outs.append(torch.softmax(a, -1) @ v)
-        o = torch.cat(outs, 2).permute(0, 2, 1, 3)
-        return o.flatten(2)
+        # softmax(q k^T * scale + mask) v in the form MNNConvert --transformerFuse turns into one
+        # Attention op (MNN's flash attention on OpenCL); the cross attention gets a zero mask, as
+        # the pattern needs the Add
+        sc = 1 / math.sqrt(q.shape[-1])
+        if kmask is None:
+            kmask = torch.zeros(1, 1, 1, k.shape[1], dtype=q.dtype, device=q.device)
+        a = q.permute(0, 2, 1, 3) @ k.permute(0, 2, 3, 1) * sc + kmask
+        o = torch.softmax(a, -1) @ v.permute(0, 2, 1, 3)
+        return o.permute(0, 2, 1, 3).reshape(q.shape[0], q.shape[1], -1)
+    @staticmethod
+    def gelu(h):   # tanh GELU as MNNConvert's FuseGeLu matches it (one GELU op, not nine)
+        return h * ((torch.tanh((h + torch.pow(h, 3.0) * 0.044715) * 0.7978845608028654) + 1.0) * 0.5)
     def block(s, b, x, mod, ctx, kmask):
         sh1, sc1, g1, sh2, sc2, g2 = b.adaLN_modulation(mod).chunk(6, dim=1)
         H = b.self_attn.num_heads
@@ -132,7 +135,7 @@ class GFlow(nn.Module):
         x = x + F.linear(s.attn(q, k, v), ca.to_out.weight, ca.to_out.bias)
         h = b.norm3(x) * (1 + sc2[:, None]) + sh2[:, None]
         fc1, fc2 = b.mlp.mlp[0], b.mlp.mlp[2]
-        h = F.linear(F.gelu(F.linear(h, fc1.weight, fc1.bias), approximate='tanh'), fc2.weight, fc2.bias)
+        h = F.linear(s.gelu(F.linear(h, fc1.weight, fc1.bias)), fc2.weight, fc2.bias)
         return x + h * g2[:, None]
     def forward(s, x, nbr64, down, cnt, up, nbr32, pos32, kmask, t, cond):
         m = s.m

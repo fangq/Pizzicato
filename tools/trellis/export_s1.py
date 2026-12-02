@@ -17,15 +17,25 @@ from PIL import Image
 from trellis import models
 import math
 import trellis.modules.attention.full_attn as _fa
-QCHUNK = int(os.environ.get('QCHUNK', '1024'))
-def _chunked_sdpa(q, k, v):
-    # the same attention, over blocks of QCHUNK queries: the score tensor stays small
-    # (MNN's OpenCL batched MatMul fails on the 1 GB [16, 4096, 4096] one)
-    q = q.permute(0, 2, 1, 3); k = k.permute(0, 2, 1, 3); v = v.permute(0, 2, 1, 3)
-    sc = 1 / math.sqrt(q.size(-1)); kt = k.transpose(-2, -1)
-    outs = [torch.softmax(q[:, :, i:i + QCHUNK] @ kt * sc, dim=-1) @ v for i in range(0, q.shape[2], QCHUNK)]
-    return torch.cat(outs, 2).permute(0, 2, 1, 3)
-_fa._naive_sdpa = _chunked_sdpa
+def _fused_sdpa(q, k, v):
+    # softmax(q k^T * scale + 0) v in the form MNNConvert --transformerFuse turns into one
+    # Attention op (MNN's flash attention on OpenCL: no score tensor at all); the zero mask
+    # is there because the pattern needs its Add
+    N, L, H, C = q.shape
+    a = q.permute(0, 2, 1, 3) @ k.permute(0, 2, 3, 1) * (1 / math.sqrt(C)) + torch.zeros(1, 1, 1, k.shape[1])
+    o = torch.softmax(a, -1) @ v.permute(0, 2, 1, 3)
+    return o.permute(0, 2, 1, 3).reshape(N, L, H * C).unflatten(-1, (H, C))
+_fa._naive_sdpa = _fused_sdpa
+class _PowGelu(nn.Module):
+    # tanh GELU as MNNConvert's FuseGeLu matches it (one GELU op, not nine)
+    def forward(s, h):
+        return h * ((torch.tanh((h + torch.pow(h, 3.0) * 0.044715) * 0.7978845608028654) + 1.0) * 0.5)
+def _pow_gelu(m):
+    for mod in list(m.modules()):
+        for name, ch in list(mod.named_children()):
+            if isinstance(ch, nn.GELU) and ch.approximate == 'tanh':
+                setattr(mod, name, _PowGelu())
+    return m
 
 run, out = sys.argv[1], sys.argv[2]
 os.makedirs(out + '/ref', exist_ok=True)
@@ -74,6 +84,7 @@ if 'dec' in only: export(dec, (z0,), ['z'], ['logits'], out + '/dec.onnx')
 
 # --- the flow transformer ---
 flow = models.from_pretrained(snap + '/ckpts/ss_flow_img_dit_L_16l8_fp16').eval(); flow.convert_to_fp32(); flow.float(); flow.dtype = torch.float32
+flow = _pow_gelu(flow)
 g = torch.Generator().manual_seed(3)
 x = torch.randn(1, 8, 16, 16, 16, generator=g); t = torch.tensor([800.0])
 v = flow(x, t, tok[:1])

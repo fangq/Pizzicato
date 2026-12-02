@@ -22,6 +22,28 @@ Convert each with
 GELU into its tanh approximation, 1% off at the output. (The VAE files must not
 have `_dec` in their names: pzai's loader takes those for SAM's decoders.)
 
+The two flow transformers (`trellis_flow.mnn`, `trellis_slatb.mnn`) also take
+`--transformerFuse`: their attention is exported as softmax(q k^T * s + mask) v
+(the cross attention with a zero mask), which that turns into MNN's Attention
+op, and their tanh GELU as x * ((tanh((x + 0.044715 x^3) * 0.79788) + 1) * 0.5),
+which MNN fuses into one GELU. This needs an MNNConvert and a libMNN from
+NeuroJSON/MNN pz-fast-weight-pack at e87877d6 or later, built with
+MNN_SUPPORT_TRANSFORMER_FUSE: the general Attention (cross attention, key masks:
+8f6538ee; flash attention on OpenCL 5c28b0bb), the 1x1 convolutions on NVIDIA's
+tensor cores (b22bd2d2), the Interpreter::GPU_TENSOR_CORES opt-in for both
+(e87877d6) and a converter fix (FuseFmhaV2 aborted on stage 1's self attention,
+b91f5fec).
+
+pzai opts the flow transformers and the mesh decoder into the tensor cores
+(fp16 operands, fp32 sums, as TRELLIS runs them itself); every other model stays
+fp32 on NVIDIA (AnySplat's object came out half its size in fp16). A run on an
+RTX 4090: stage 1's flow 589 -> 78 ms, stage 2's batched flow (2 views and the
+unconditional row) 736 -> 127 ms, 2-3e-4 off TRELLIS's fp32 model
+(PZ_AI_PRECISION=high keeps fp32: 262 and 408 ms). The 8-photo test (AnySplat +
+TRELLIS completion) went 200 s -> 67 s with warm caches (the first run after an
+MNN update also compiles the new kernels and retunes); the mesh moved by a
+median 1e-7, 99% within 2.8e-4, at most 4.5e-3 (the box diagonal is 0.72).
+
 Stage 2's sparse 3-D networks are exported in a gather form: each submanifold
 3x3x3 convolution is sum_k Gather(x, nbr[k]) @ W_k with the neighbour tables
 built in C (core/pzai.cpp), the pooling and the subdivision Gathers too, the
@@ -38,11 +60,12 @@ built in C (core/pzai.cpp), the pooling and the subdivision Gathers too, the
   multiple of 4, so the voxels are padded to a multiple of 8 (masked out of the
   attention, the group norms over the real rows by pre-scaled masks: MNN's
   OpenCL also divides by a scalar input as if by infinity).
-- the attention runs over chunks of queries (MNN's OpenCL fails on the
-  1 GB [16, 4096, 4096] score tensor of stage 1); in stage 2 a fixed number of
-  equal chunks (4 in the flow, 32 in the decoder) whose size follows the input,
-  so the voxels are padded to a multiple of 32 (a loop over a size would be
-  unrolled at the export size).
+- the unbatched stage-2 flow (`export_s2.py`) and the decoder run the attention
+  over a fixed number of equal chunks of queries (4 in the flow, 32 in the
+  decoder: MNN's OpenCL batched MatMul failed on a 1 GB score tensor) whose size
+  follows the input, so the voxels are padded to a multiple of 32 (a loop over
+  a size would be unrolled at the export size). The fused flows store no score
+  tensor and need no chunks.
 - the batched stage-2 flow (`export_s2b.py`) makes its batch-wide zeros as
   c - c, not c * 0: MNN's OpenCL BinaryOp of a [B, 1, 1] tensor with a 0-d
   constant gives NaN. It also needs an MNN with the batch_gather bounds fix
