@@ -12,6 +12,7 @@ and writes reference inputs and outputs for the C side.
 | `export_s1.py <run> <out>` | `dino.onnx`, `flow_onnx/flow.onnx`, `enc.onnx`, `dec.onnx` | `trellis_dino.mnn`, `trellis_flow.mnn` (+ `.weight`), `trellis_ssenc.mnn`, `trellis_ssdec.mnn` |
 | `export_s2.py <out>` | `slat_onnx/slat.onnx` | `trellis_slat.mnn` (+ `.weight`) |
 | `export_s2dec.py <out>` | `dec_onnx/sdec.onnx` | `trellis_sdec.mnn` |
+| `export_s2b.py <out>` | `slatb_onnx/slatb.onnx` | `trellis_slatb.mnn` (+ `.weight`; optional: stage 2's flow with the views batched, one run a step) |
 
 Convert each with
 
@@ -42,3 +43,9 @@ built in C (core/pzai.cpp), the pooling and the subdivision Gathers too, the
   equal chunks (4 in the flow, 32 in the decoder) whose size follows the input,
   so the voxels are padded to a multiple of 32 (a loop over a size would be
   unrolled at the export size).
+- the batched stage-2 flow (`export_s2b.py`) makes its batch-wide zeros as
+  c - c, not c * 0: MNN's OpenCL BinaryOp of a [B, 1, 1] tensor with a 0-d
+  constant gives NaN. It also needs an MNN with the batch_gather bounds fix
+  (NeuroJSON/MNN pz-fast-weight-pack, bcceaca2): GPU tuning at resize time
+  runs the gathers on unset indices, and the old kernel read past its input on
+  the batched sizes (the NVIDIA queue failed, resizeSession segfaulted).

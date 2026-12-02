@@ -3562,6 +3562,62 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
         }
 
         std::string be2;
+        /* the views batched in one run a step (trellis_slatb.mnn: cond [B, ...], v [B, Np, 8],
+           the all-zero unconditional row last), else one run a view */
+        const bool batched = access((d + "trellis_slatb.mnn").c_str(), R_OK) == 0 && !getenv("PZ_TRELLIS_UNBATCHED");
+
+        if (batched) {
+            std::vector<float> condb((size_t)(n + 1) * T, 0.f), vb((size_t)(n + 1) * 8 * Np);
+            memcpy(condb.data(), tok.data(), (size_t)n * T * sizeof(float));
+            rc = tr_with(d + "trellis_slatb.mnn", device, 6000, "structured-latent flow (batched)", [&](pz_ai * h) {
+                float tt = 0;
+                std::vector<tr_in2> in = {
+                    {"x", {Np, 8}, xs.data(), false}, {"nbr64", {27, Np}, nb64.data(), true},
+                    {"down", {8, Mp}, down.data(), true}, {"cnt", {Mp, 1}, cnt.data(), false},
+                    {"up", {Np}, up.data(), true}, {"nbr32", {27, Mp}, nb32.data(), true},
+                    {"pos32", {Mp, 3}, pos32.data(), false}, {"kmask", {1, 1, 1, Mp}, km32.data(), false},
+                    {"t", {1}, &tt, false}, {"cond", {n + 1, TR_TOK, TR_C}, condb.data(), false}
+                };
+
+                if (tr_resize2(h, in) != 0) {
+                    return -1;
+                }
+
+                for (int k = 0; k < steps; k++) {
+                    tt = (float)(1000.0 * ts2[k]);
+
+                    if (tr_run2(h, in, "v", vb.data(), vb.size()) != 0) {
+                        return -1;
+                    }
+
+                    const bool guided = ts2[k] >= 0.5 && ts2[k] <= 1.0 && cfg2 != 0;
+                    const float* neg = vb.data() + (size_t)n * 8 * Np;
+
+                    for (size_t j = 0; j < (size_t)8 * N; j++) {
+                        float m = 0;
+
+                        for (int i = 0; i < n; i++) {
+                            m += vb[(size_t)i * 8 * Np + j];
+                        }
+
+                        m /= n;
+                        vc[j] = guided ? (1 + cfg2) * m - cfg2 * neg[j] : m;
+                    }
+
+                    float dt = (float)(ts2[k] - ts2[k + 1]);
+
+                    for (size_t j = 0; j < (size_t)8 * N; j++) {
+                        xs[j] -= dt * vc[j];
+                    }
+
+                    if (cb && cb(user, done, total)) {
+                        return 1;
+                    }
+                }
+
+                return 0;
+            }, be2);
+        } else
         rc = tr_with(d + "trellis_slat.mnn", device, 4500, "structured-latent flow", [&](pz_ai * h) {
             float tt = 0;
             std::vector<tr_in2> in = {
