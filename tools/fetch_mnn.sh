@@ -26,7 +26,8 @@
 # clean rebuild: `rm -rf third_party/mnn third_party/mnn-build`.
 #
 # Environment variables:
-#   MNN_TAG       Git tag/branch in NeuroJSON/MNN. Default v3.5-gpu-opt.
+#   MNN_TAG       Git tag/branch/commit in NeuroJSON/MNN. Default: the
+#                 pz-fast-weight-pack commit below.
 #   MNN_OPENCL    1 (default) to enable MNN's OpenCL backend, 0 to skip.
 #   MNN_VULKAN    1 to enable MNN's Vulkan backend, 0 (default) to skip.
 #   MNN_JOBS      Parallel make jobs. Default $(nproc) on Linux, sysctl
@@ -37,11 +38,15 @@
 set -euo pipefail
 
 # MNN_REF can be a branch, tag, or commit SHA on NeuroJSON/MNN. The
-# default tag is the production ref: int64-overflow fixes + native OpenCL
-# and Vulkan Conv3D/Deconv3D + MatMul LWS fix + siam_mnn_*_cl_error
-# diagnostics. Pin MNN_REF=v3.5-int64fix for the slower int64-only subset.
-# MNN_TAG is accepted as a synonym for back-compat.
-MNN_REF="${MNN_REF:-${MNN_TAG:-v3.5-gpu-opt}}"
+# default is a commit of branch pz-fast-weight-pack (on v3.5-gpu-opt4:
+# int64-overflow fixes, native OpenCL / Vulkan Conv3D, tensor-core Conv3D),
+# which adds what Pizzicato's models need: the fast 1x1 weight packing, the
+# batch_gather bounds fix, the general Attention (cross attention, key
+# masks) with OpenCL flash attention, and the tensor-core 1x1 convolution /
+# attention behind Interpreter::GPU_TENSOR_CORES (TRELLIS's flow models
+# need these; see tools/trellis/README.md). A commit, not the branch, so a
+# build is reproducible. MNN_TAG is accepted as a synonym for back-compat.
+MNN_REF="${MNN_REF:-${MNN_TAG:-e87877d6b6f00c71480e16e66b92555681c96634}}"
 MNN_TAG="$MNN_REF"   # used in stage-dir naming below
 MNN_OPENCL="${MNN_OPENCL:-1}"
 # MNN_VULKAN=1 also builds MNN's Vulkan backend. Opt-in (default 0) because the
