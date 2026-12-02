@@ -531,7 +531,8 @@ static int prior_sdf(const uint8_t* occ, float* sdf) {
 }
 
 /* the prior's signed distance at a lattice point p (the first camera's frame),
- * in model units; 0 outside its grid */
+ * in model units; 0 outside its grid. Its fine field where all eight vertices
+ * around p are known, else the coarse one */
 static int prior_at(const pz_prior* pr, const float* sdf, const float* p, float* out) {
     const pz_frame* fr = &pr->fr;
     float m[3] = {p[0], p[2], -p[1]}, q[3], g[3], w[3];
@@ -541,6 +542,43 @@ static int prior_at(const pz_prior* pr, const float* sdf, const float* p, float*
     for (d = 0; d < 3; d++) {
         q[d] = fr->R[3 * d] * (m[0] - fr->c0[0]) + fr->R[3 * d + 1] * (m[1] - fr->c0[1]) +
                fr->R[3 * d + 2] * (m[2] - fr->c0[2]) - fr->ctr[d];
+    }
+
+    if (pr->fine && pr->fine_ok && pr->fine_res > 1) {
+        const int R = pr->fine_res, V = R + 1;
+        int ok = 1;
+
+        for (d = 0; d < 3; d++) {
+            g[d] = (q[d] * fr->scale + 0.5f) * R; /* vertices at integers */
+
+            if (g[d] < 0 || g[d] >= R) {
+                ok = 0;
+                break;
+            }
+
+            i0[d] = (int)g[d];
+            w[d] = g[d] - i0[d];
+        }
+
+        for (a = 0; ok && a < 8; a++) {
+            size_t v = ((size_t)(i0[0] + (a & 1)) * V + i0[1] + ((a >> 1) & 1)) * V + i0[2] + (a >> 2);
+
+            if (!pr->fine_ok[v]) {
+                ok = 0;
+            } else {
+                s += ((a & 1) ? w[0] : 1 - w[0]) * (((a >> 1) & 1) ? w[1] : 1 - w[1]) * ((a >> 2) ? w[2] : 1 - w[2]) * pr->fine[v];
+            }
+        }
+
+        if (ok) {
+            *out = s / fr->scale; /* cube units to model units */
+            return 1;
+        }
+
+        s = 0;
+    }
+
+    for (d = 0; d < 3; d++) {
         g[d] = (q[d] * fr->scale + 0.5f) * 64 - 0.5f; /* voxel centres at integers */
 
         if (g[d] < 0 || g[d] > 63) {

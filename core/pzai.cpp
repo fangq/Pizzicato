@@ -2733,6 +2733,8 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
                 std::vector<pz_image> vw(n);
                 std::vector<std::vector<uint8_t>> mk(n);
                 std::vector<const unsigned char*> mp(n);
+                std::vector<float> fine;
+                std::vector<uint8_t> fine_ok;
                 char tinfo[256] = "";
                 int e = 0;
 
@@ -2785,8 +2787,18 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
                 }
 
                 if (e == 0) {
+                    /* stage 2 too, when its models are there */
+                    bool two = access((std::string(trellis) + "/trellis_slat.mnn").c_str(), R_OK) == 0 &&
+                               access((std::string(trellis) + "/trellis_sdec.mnn").c_str(), R_OK) == 0 && !getenv("PZ_TRELLIS_COARSE");
+
+                    if (two) {
+                        fine.resize((size_t)257 * 257 * 257);
+                        fine_ok.resize((size_t)257 * 257 * 257);
+                    }
+
                     e = pz_ai_trellis_coarse(trellis, device, vw.data(), mp.data(), n, occ0.data(), 0.5f, 7.5f, 25, 1, nullptr,
-                                             occ1.data(), nullptr, nullptr, nullptr, tinfo, sizeof(tinfo));
+                                             occ1.data(), nullptr, two ? fine.data() : nullptr, two ? fine_ok.data() : nullptr,
+                                             nullptr, nullptr, tinfo, sizeof(tinfo));
                 }
 
                 for (pz_image& q : vw) {
@@ -2799,6 +2811,9 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
 
                     pr.fr = fr;
                     pr.occ = occ1.data();
+                    pr.fine = fine.empty() ? nullptr : fine.data();
+                    pr.fine_ok = fine_ok.empty() ? nullptr : fine_ok.data();
+                    pr.fine_res = 256;
 
                     if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, volume, &pr, &m2) == 0) {
                         pz_mesh_free(&m);
@@ -3096,9 +3111,117 @@ static int tr_with(const std::string& path, int device, long mb, const char* wha
     return -1;
 }
 
+
+/* stage 2's models take index tables (int32) and change shape with the object:
+   typed inputs, the session resized to them once */
+struct tr_in2 {
+    const char* name;
+    std::vector<int> shape;
+    const void* data;
+    bool isint;
+};
+
+static int tr_resize2(pz_ai* h, const std::vector<tr_in2>& ins) {
+    for (const tr_in2& i : ins) {
+        MNN::Tensor* t = h->net->getSessionInput(h->sess, i.name);
+
+        if (!t) {
+            return fail(std::string("not the TRELLIS model expected (input ") + i.name + ")");
+        }
+
+        h->net->resizeTensor(t, i.shape);
+    }
+
+    h->net->resizeSession(h->sess);
+    int status = 0;
+    h->net->getSessionInfo(h->sess, MNN::Interpreter::RESIZE_STATUS, &status);
+    return status == 0 ? 0 : fail("cannot allocate TRELLIS's buffers");
+}
+
+static int tr_run2(pz_ai* h, const std::vector<tr_in2>& ins, const char* oname, float* out, size_t n) {
+    for (const tr_in2& i : ins) {
+        MNN::Tensor* t = h->net->getSessionInput(h->sess, i.name);
+        size_t cnt = 1;
+
+        for (int d : i.shape) {
+            cnt *= d;
+        }
+
+        if (i.isint) {
+            std::unique_ptr<MNN::Tensor> host(MNN::Tensor::create<int>(i.shape, nullptr, MNN::Tensor::CAFFE));
+            memcpy(host->host<int>(), i.data, cnt * sizeof(int));
+            t->copyFromHostTensor(host.get());
+        } else {
+            std::unique_ptr<MNN::Tensor> host(MNN::Tensor::create<float>(i.shape, nullptr, MNN::Tensor::CAFFE));
+            memcpy(host->host<float>(), i.data, cnt * sizeof(float));
+            t->copyFromHostTensor(host.get());
+        }
+    }
+
+    if (h->net->runSession(h->sess) != MNN::NO_ERROR) {
+        return fail("MNN runSession failed");
+    }
+
+    if (h->cache_dirty) {
+        h->net->updateCacheFile(h->sess);
+        h->cache_dirty = false;
+    }
+
+    MNN::Tensor* t = h->net->getSessionOutput(h->sess, oname);
+
+    if (!t || (size_t)t->elementSize() < n) {
+        return fail(std::string("not the TRELLIS model expected (output ") + oname + ")");
+    }
+
+    MNN::Tensor host(t, MNN::Tensor::CAFFE);
+    t->copyToHostTensor(&host);
+    memcpy(out, host.host<float>(), n * sizeof(float));
+    return all_finite(out, n) ? 0 : fail("the TRELLIS model's output is not finite");
+}
+
+/* the 27 neighbours (3 x 3 x 3, the first index slowest) of each of the first `nreal` of `rows`
+   voxels at resolution R, by a dense lookup; absent ones (and the padding's) -> `absent` */
+static void tr_nbrs(const std::vector<int>& c, int nreal, int rows, int R, int absent, std::vector<int>& out) {
+    std::vector<int> L((size_t)R * R * R, -1);
+
+    for (int i = 0; i < nreal; i++) {
+        L[((size_t)c[3 * i] * R + c[3 * i + 1]) * R + c[3 * i + 2]] = i;
+    }
+
+    out.assign((size_t)27 * rows, absent);
+
+    for (int i = 0; i < nreal; i++) {
+        for (int k = 0; k < 27; k++) {
+            int x = c[3 * i] + k / 9 - 1, y = c[3 * i + 1] + k / 3 % 3 - 1, z = c[3 * i + 2] + k % 3 - 1;
+
+            if (x >= 0 && y >= 0 && z >= 0 && x < R && y < R && z < R) {
+                int j = L[((size_t)x * R + y) * R + z];
+
+                if (j >= 0) {
+                    out[(size_t)k * rows + i] = j;
+                }
+            }
+        }
+    }
+}
+
+/* each row's 8 children (x, y, z bits, z fastest: TRELLIS's SparseSubdivide), row i*8+j */
+static void tr_subdiv(const std::vector<int>& c, std::vector<int>& out) {
+    size_t n = c.size() / 3;
+    out.resize(n * 24);
+
+    for (size_t i = 0; i < n; i++) {
+        for (int j = 0; j < 8; j++) {
+            out[24 * i + 3 * j] = 2 * c[3 * i] + (j >> 2);
+            out[24 * i + 3 * j + 1] = 2 * c[3 * i + 1] + ((j >> 1) & 1);
+            out[24 * i + 3 * j + 2] = 2 * c[3 * i + 2] + (j & 1);
+        }
+    }
+}
+
 extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image* views, const unsigned char* const* masks,
                                     int n, const unsigned char* init, float t0, float cfg, int steps, unsigned seed,
-                                    const float* noise, unsigned char* occ, float* logits,
+                                    const float* noise, unsigned char* occ, float* logits, float* fine, unsigned char* fine_ok,
                                     pz_ai_progress cb, void* user, char* info, int infolen) {
     g_err.clear();
 
@@ -3134,7 +3257,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
         }
     }
 
-    int nsteps = steps - k0, total = n + nsteps + 2, done = 0;
+    int nsteps = steps - k0, total = n + nsteps + 2 + (fine && fine_ok ? steps + 1 : 0), done = 0;
 
     /* 1. the views and their DINOv2 tokens */
     std::vector<float> img(I), tok((size_t)n * T);
@@ -3305,15 +3428,297 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
         return rc;
     }
 
-    int nv = 0;
+    int nv = 0, nfine = 0;
+    std::string fine2_err;
 
     for (int i = 0; i < TR_OCC; i++) {
         occ[i] = lg[i] > 0;
-        nv += occ[i];
+    }
+
+    if (const char* of = getenv("PZ_TRELLIS_OCC")) { /* tests: stage 1's result from a file */
+        FILE* f = fopen(of, "rb");
+
+        if (!f || fread(occ, 1, TR_OCC, f) != (size_t)TR_OCC) {
+            if (f) {
+                fclose(f);
+            }
+
+            return fail(std::string("cannot read the occupancy ") + of);
+        }
+
+        fclose(f);
+    }
+
+    for (int i = 0; i < TR_OCC; i++) {
+        nv += occ[i] != 0;
     }
 
     if (logits) {
         memcpy(logits, lg.data(), TR_OCC * sizeof(float));
+    }
+
+
+    /* 5. stage 2: the structured latent on those voxels (its flow, the same
+       sampler), decoded to the signed distance of a 256^3 grid */
+    if (fine && fine_ok) {
+        static const float MEAN[8] = {-2.1687545776f, -0.0043470464f, -0.1335234940f, -0.0841807276f,
+                                      -0.5271206498f, 0.7238689065f, -1.1414450407f, 1.2039363384f
+                                     };
+        static const float STD[8] = {2.3776507378f, 2.3863782883f, 2.1244180202f, 2.1748552322f,
+                                     2.6639447212f, 2.3711922169f, 2.6217446327f, 2.6845231056f
+                                    };
+        const char* c2 = getenv("PZ_TRELLIS_CFG2");
+        const float cfg2 = c2 && *c2 ? (float)atof(c2) : 3.0f;
+        std::vector<int> c64;
+
+        for (int i = 0; i < TR_OCC; i++) {
+            if (occ[i]) {
+                c64.push_back(i / 4096);
+                c64.push_back(i / 64 % 64);
+                c64.push_back(i % 64);
+            }
+        }
+
+        /* padded: a multiple of 32 (the exports split the queries into 32 equal
+           chunks; MNN's OpenCL wants row counts of multiples of 4) */
+        const int N = (int)c64.size() / 3, Np = (N + 31) / 32 * 32;
+
+        if (N < 8) {
+            return fail("TRELLIS's coarse shape is empty");
+        }
+
+        c64.resize((size_t)3 * Np, 0);
+
+        /* the 32^3 parents: the mean of the children (TRELLIS counts its zero
+           start too), and back */
+        std::vector<int> L32(32 * 32 * 32, -1), c32, up(Np, 0), nb64, nb32;
+
+        for (int i = 0; i < N; i++) {
+            int k = ((c64[3 * i] / 2) * 32 + c64[3 * i + 1] / 2) * 32 + c64[3 * i + 2] / 2;
+
+            if (L32[k] < 0) {
+                L32[k] = (int)c32.size() / 3;
+                c32.push_back(c64[3 * i] / 2);
+                c32.push_back(c64[3 * i + 1] / 2);
+                c32.push_back(c64[3 * i + 2] / 2);
+            }
+
+            up[i] = L32[k];
+        }
+
+        const int M = (int)c32.size() / 3, Mp = (M + 7) / 8 * 8;
+        std::vector<int> down((size_t)8 * Mp, Np), fill(Mp, 0);
+        std::vector<float> cnt(Mp, 1.f), pos32((size_t)3 * Mp, 0.f), km32(Mp, 0.f);
+
+        for (int i = 0; i < N; i++) {
+            down[(size_t)fill[up[i]]++ * Mp + up[i]] = i;
+        }
+
+        for (int p = 0; p < Mp; p++) {
+            if (p < M) {
+                cnt[p] = (float)(fill[p] + 1);
+
+                for (int d = 0; d < 3; d++) {
+                    pos32[3 * p + d] = (float)c32[3 * p + d];
+                }
+            } else {
+                km32[p] = -1e9f;
+            }
+        }
+
+        tr_nbrs(c64, N, Np, 64, Np, nb64);
+        tr_nbrs(c32, M, Mp, 32, Mp, nb32);
+
+        /* the noise: from the seed, or a file (to reproduce a run) */
+        std::vector<float> xs((size_t)8 * Np, 0.f), vs((size_t)8 * Np), vc((size_t)8 * Np), zero(T, 0.f);
+        const char* nf = getenv("PZ_TRELLIS_NOISE2");
+
+        if (nf && *nf) {
+            FILE* f = fopen(nf, "rb");
+
+            if (!f || fread(xs.data(), sizeof(float), (size_t)8 * N, f) != (size_t)8 * N) {
+                if (f) {
+                    fclose(f);
+                }
+
+                return fail(std::string("cannot read the noise ") + nf);
+            }
+
+            fclose(f);
+        } else {
+            std::mt19937 g(seed + 1);
+            std::normal_distribution<float> nd(0.f, 1.f);
+
+            for (size_t i = 0; i < (size_t)8 * N; i++) {
+                xs[i] = nd(g);
+            }
+        }
+
+        std::vector<double> ts2(steps + 1);
+
+        for (int i = 0; i <= steps; i++) {
+            double t = 1.0 - (double)i / steps;
+            ts2[i] = RT * t / (1 + (RT - 1) * t);
+        }
+
+        std::string be2;
+        rc = tr_with(d + "trellis_slat.mnn", device, 4500, "structured-latent flow", [&](pz_ai * h) {
+            float tt = 0;
+            std::vector<tr_in2> in = {
+                {"x", {Np, 8}, xs.data(), false}, {"nbr64", {27, Np}, nb64.data(), true},
+                {"down", {8, Mp}, down.data(), true}, {"cnt", {Mp, 1}, cnt.data(), false},
+                {"up", {Np}, up.data(), true}, {"nbr32", {27, Mp}, nb32.data(), true},
+                {"pos32", {Mp, 3}, pos32.data(), false}, {"kmask", {1, 1, 1, Mp}, km32.data(), false},
+                {"t", {1}, &tt, false}, {"cond", {1, TR_TOK, TR_C}, tok.data(), false}
+            };
+
+            if (tr_resize2(h, in) != 0) {
+                return -1;
+            }
+
+            for (int k = 0; k < steps; k++) {
+                tt = (float)(1000.0 * ts2[k]);
+                std::fill(vc.begin(), vc.end(), 0.f);
+
+                for (int i = 0; i < n; i++) {
+                    in[9].data = tok.data() + (size_t)i * T;
+
+                    if (tr_run2(h, in, "v", vs.data(), (size_t)8 * Np) != 0) {
+                        return -1;
+                    }
+
+                    for (size_t j = 0; j < (size_t)8 * N; j++) {
+                        vc[j] += vs[j] / n;
+                    }
+                }
+
+                if (ts2[k] >= 0.5 && ts2[k] <= 1.0 && cfg2 != 0) {
+                    in[9].data = zero.data();
+
+                    if (tr_run2(h, in, "v", vs.data(), (size_t)8 * Np) != 0) {
+                        return -1;
+                    }
+
+                    for (size_t j = 0; j < (size_t)8 * N; j++) {
+                        vc[j] = (1 + cfg2) * vc[j] - cfg2 * vs[j];
+                    }
+                }
+
+                float dt = (float)(ts2[k] - ts2[k + 1]);
+
+                for (size_t j = 0; j < (size_t)8 * N; j++) {
+                    xs[j] -= dt * vc[j];
+                }
+
+                if (cb && cb(user, done, total)) {
+                    return 1;
+                }
+            }
+
+            return 0;
+        }, be2);
+
+        if (rc == 1) {
+            return 1;
+        }
+
+        if (rc == 0) if (const char* dd = getenv("PZ_TRELLIS_DUMP")) {
+            std::string p = std::string(dd) + "_slat.bin";
+            if (FILE* f = fopen(p.c_str(), "wb")) {
+                fwrite(xs.data(), sizeof(float), (size_t)8 * N, f);
+                fclose(f);
+            }
+        }
+
+        /* the decoder: the latent denormalised; swin windows of 8^3 (shifted by
+           4 every other block); subdivided twice, all Np rows (the padding's
+           children no one's neighbours) */
+        /* the group norms over the real rows: masks of 1 / (rows x channels a
+           group: 768, 192 and 96 channels in 32 groups) */
+        std::vector<float> slat((size_t)8 * Np, 0.f), pos64((size_t)3 * Np, 0.f), w0(Np, -1.f), w1(Np, -1.f),
+            km64(Np, 0.f), rm64(Np, 0.f), rm128((size_t)8 * Np, 0.f), rm256((size_t)64 * Np, 0.f);
+
+        std::fill(rm128.begin(), rm128.begin() + (size_t)8 * N, 1.0f / (8.0f * N * 6));
+        std::fill(rm256.begin(), rm256.begin() + (size_t)64 * N, 1.0f / (64.0f * N * 3));
+
+        for (int i = 0; i < Np; i++) {
+            if (i < N) {
+                for (int c = 0; c < 8; c++) {
+                    slat[8 * i + c] = xs[8 * i + c] * STD[c] + MEAN[c];
+                }
+
+                for (int dd = 0; dd < 3; dd++) {
+                    pos64[3 * i + dd] = (float)c64[3 * i + dd];
+                }
+
+                w0[i] = (float)(((c64[3 * i] / 8) * 9 + c64[3 * i + 1] / 8) * 9 + c64[3 * i + 2] / 8);
+                w1[i] = (float)((((c64[3 * i] + 4) / 8) * 9 + (c64[3 * i + 1] + 4) / 8) * 9 + (c64[3 * i + 2] + 4) / 8);
+                rm64[i] = 1.0f / ((float)N * 24);
+            } else {
+                km64[i] = -1e9f;
+            }
+        }
+
+        std::vector<int> c128, c256, nb128, nb256;
+        tr_subdiv(c64, c128);
+        tr_subdiv(c128, c256);
+        tr_nbrs(c128, 8 * N, 8 * Np, 128, 8 * Np, nb128);
+        tr_nbrs(c256, 64 * N, 64 * Np, 256, 64 * Np, nb256);
+        const int FC = 101;
+        std::vector<float> f(rc == 0 ? (size_t)64 * Np * FC : 0);
+        if (rc == 0) rc = tr_with(d + "trellis_sdec.mnn", device, 3500, "mesh decoder", [&](pz_ai * h) {
+            std::vector<tr_in2> in = {
+                {"slat", {Np, 8}, slat.data(), false}, {"pos64", {Np, 3}, pos64.data(), false},
+                {"wid0", {Np}, w0.data(), false}, {"wid1", {Np}, w1.data(), false},
+                {"kmask", {1, 1, 1, Np}, km64.data(), false}, {"rm64", {Np, 1}, rm64.data(), false},
+                {"rm128", {8 * Np, 1}, rm128.data(), false}, {"rm256", {64 * Np, 1}, rm256.data(), false},
+                {"nbr128", {27, 8 * Np}, nb128.data(), true},
+                {"nbr256", {27, 64 * Np}, nb256.data(), true}
+            };
+
+            if (tr_resize2(h, in) != 0) {
+                return -1;
+            }
+
+            return tr_run2(h, in, "f", f.data(), (size_t)64 * N * FC);
+        }, be2);
+
+        /* stage 2 failing leaves stage 1's shape: no fine field, a note */
+        if (rc != 0) {
+            fine2_err = g_err;
+            g_err.clear();
+            memset(fine_ok, 0, (size_t)257 * 257 * 257);
+            rc = 0;
+        } else {
+
+        /* the 257^3 vertices: each the mean of the corners it is (TRELLIS's
+           sparse_cube2verts; corners x fastest, the sdf biased by -1/256) */
+        const size_t V3 = (size_t)257 * 257 * 257;
+        memset(fine_ok, 0, V3);
+        memset(fine, 0, V3 * sizeof(float));
+
+        for (int r = 0; r < 64 * N; r++) {
+            for (int k = 0; k < 8; k++) {
+                size_t v = ((size_t)(c256[3 * r] + (k & 1)) * 257 + c256[3 * r + 1] + ((k >> 1) & 1)) * 257 +
+                           c256[3 * r + 2] + (k >> 2);
+
+                fine[v] += f[(size_t)r * FC + k] - 1.0f / 256;
+
+                if (fine_ok[v] < 255) {
+                    fine_ok[v]++;
+                }
+            }
+        }
+
+        for (size_t v = 0; v < V3; v++) {
+            if (fine_ok[v]) {
+                fine[v] /= fine_ok[v];
+                fine_ok[v] = 1;
+            }
+        }
+
+        nfine = 64 * N;
+        }
     }
 
     if (cb) {
@@ -3321,8 +3726,9 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
     }
 
     if (info && infolen > 0) {
-        snprintf(info, (size_t)infolen, "%d views (%s): %d of 64^3 voxels, %d steps from t = %.2f", n,
-                 be_flow.c_str(), nv, nsteps, tstart);
+        snprintf(info, (size_t)infolen, "%d views (%s): %d of 64^3 voxels, %d steps from t = %.2f%s", n,
+                 be_flow.c_str(), nv, nsteps, tstart, nfine ? (", " + std::to_string(nfine) + " of 256^3 in detail").c_str() :
+                 !fine2_err.empty() ? (", no detail: " + fine2_err).c_str() : "");
     }
 
     return 0;

@@ -5318,7 +5318,7 @@ begin
       if not CbT.Enabled then
         CbT.Hint := 'TRELLIS''s models are not in ' + PzAIModelDir
       else
-        CbT.Hint := 'About a minute more on a fast GPU, several on a slower one';
+        CbT.Hint := 'A few minutes more on a fast GPU, longer on a slower one';
       CbT.ShowHint := True;
       B1 := TButton.Create(F);
       B1.Parent := F;

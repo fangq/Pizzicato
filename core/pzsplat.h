@@ -70,6 +70,12 @@ typedef struct {
 typedef struct {
     pz_frame fr;
     const uint8_t* occ;
+    /* finer (may be NULL): a signed distance (in units of the frame's cube) at
+     * the (res+1)^3 vertices of a res^3 grid over the same cube, x slowest;
+     * fine_ok marks the vertices it is known at (elsewhere occ decides) */
+    const float* fine;
+    const uint8_t* fine_ok;
+    int fine_res;
 } pz_prior;
 
 /* a surface: the depth maps fused into a truncated signed distance field on

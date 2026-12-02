@@ -1,0 +1,85 @@
+"""export_s1.py <run dir> <out dir>: TRELLIS-image-large stage 1 to ONNX (fp32), with reference data.
+
+  dino.onnx     img [1,3,518,518] (RGB 0..1, background premultiplied to black)
+                -> tok [1,1374,1024]: DINOv2 ViT-L/14-reg x_prenorm, layer-normed (no affine),
+                   ImageNet normalisation inside the graph
+  flow.onnx     x [1,8,16,16,16], t [1] (1000 * flow time), cond [1,1374,1024] -> v [1,8,16,16,16]
+  enc.onnx      occ [1,1,64,64,64] (0/1) -> z [1,8,16,16,16] (posterior mean)
+  dec.onnx      z [1,8,16,16,16] -> logits [1,1,64,64,64]
+Reference data (raw float32, C order) in <out>/ref/: dino_in/out (view 0), flow_x/t/cond/out,
+enc_in/out, dec_in/out, plus tok_all (all views) for the end-to-end check.
+Runs on CPU for the export; the references come from the same fp32 models."""
+import os, sys, glob, json, time
+os.environ['ATTN_BACKEND'] = 'naive'; os.environ['XFORMERS_DISABLED'] = '1'; os.environ.setdefault('SPCONV_ALGO', 'native')
+sys.path.insert(0, '/space/bixi/1/users/fangq/tmp/pizzicato/trellis/src'); sys.path.insert(0, '/drives/hoyi1/users/fangq/tmp/trellis/stubs')
+import numpy as np, torch, torch.nn as nn, torch.nn.functional as F
+from PIL import Image
+from trellis import models
+import math
+import trellis.modules.attention.full_attn as _fa
+QCHUNK = int(os.environ.get('QCHUNK', '1024'))
+def _chunked_sdpa(q, k, v):
+    # the same attention, over blocks of QCHUNK queries: the score tensor stays small
+    # (MNN's OpenCL batched MatMul fails on the 1 GB [16, 4096, 4096] one)
+    q = q.permute(0, 2, 1, 3); k = k.permute(0, 2, 1, 3); v = v.permute(0, 2, 1, 3)
+    sc = 1 / math.sqrt(q.size(-1)); kt = k.transpose(-2, -1)
+    outs = [torch.softmax(q[:, :, i:i + QCHUNK] @ kt * sc, dim=-1) @ v for i in range(0, q.shape[2], QCHUNK)]
+    return torch.cat(outs, 2).permute(0, 2, 1, 3)
+_fa._naive_sdpa = _chunked_sdpa
+
+run, out = sys.argv[1], sys.argv[2]
+os.makedirs(out + '/ref', exist_ok=True)
+snap = glob.glob('/drives/hoyi1/users/fangq/tmp/trellis/hf/hub/models--microsoft--TRELLIS-image-large/snapshots/*')[0]
+torch.set_grad_enabled(False)
+dev = 'cpu'
+def save(name, a): np.ascontiguousarray(a.detach().float().cpu().numpy() if torch.is_tensor(a) else a, dtype=np.float32).tofile(out + '/ref/' + name + '.bin')
+def export(m, args, names, outs, path):
+    t0 = time.time()
+    torch.onnx.export(m, args, path, input_names=names, output_names=outs, opset_version=17, do_constant_folding=True)
+    print('exported %s in %.0f s' % (path, time.time() - t0)); sys.stdout.flush()
+
+only = os.environ.get('ONLY', 'dino,flow,enc,dec').split(',')
+
+# --- DINOv2 ---
+class Dino(nn.Module):
+    def __init__(s, m):
+        super().__init__(); s.m = m
+        s.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        s.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+    def forward(s, img):
+        f = s.m.forward_features((img - s.mean) / s.std)['x_prenorm']
+        return F.layer_norm(f, f.shape[-1:])
+views = sorted(glob.glob(run + '/cond*.png'))
+imgs = torch.stack([torch.from_numpy(np.asarray(Image.open(p).convert('RGB').resize((518, 518), Image.LANCZOS), np.float32) / 255).permute(2, 0, 1) for p in views])
+dino = Dino(torch.hub.load('facebookresearch/dinov2', 'dinov2_vitl14_reg', pretrained=True).eval()).eval()
+tok = torch.cat([dino(imgs[i:i + 1]) for i in range(len(imgs))])
+save('tok_all', tok); save('dino_in', imgs[:1]); save('dino_out', tok[:1])
+print('DINOv2: %d views -> %s' % (len(imgs), list(tok.shape))); sys.stdout.flush()
+if 'dino' in only: export(dino, (imgs[:1],), ['img'], ['tok'], out + '/dino.onnx')
+del dino
+
+# --- the coarse VAE ---
+enc = models.from_pretrained(snap + '/ckpts/ss_enc_conv3d_16l8_fp16').eval(); enc.convert_to_fp32(); enc.float()
+dec = models.from_pretrained(snap + '/ckpts/ss_dec_conv3d_16l8_fp16').eval(); dec.convert_to_fp32(); dec.float()
+occ = torch.from_numpy(np.load(run + '/occ64.npy')).float()[None, None]
+z0 = enc(occ); lg = dec(z0)
+save('enc_in', occ); save('enc_out', z0); save('dec_in', z0); save('dec_out', lg)
+print('VAE: occupancy %d -> z %s -> logits, IoU %.3f' % (occ.sum().item(), list(z0.shape),
+      ((lg > 0) & (occ > 0)).sum().item() / ((lg > 0) | (occ > 0)).sum().item())); sys.stdout.flush()
+class Enc(nn.Module):
+    def __init__(s, m): super().__init__(); s.m = m
+    def forward(s, occ): return s.m(occ, sample_posterior=False)
+if 'enc' in only: export(Enc(enc), (occ,), ['occ'], ['z'], out + '/enc.onnx')
+if 'dec' in only: export(dec, (z0,), ['z'], ['logits'], out + '/dec.onnx')
+
+# --- the flow transformer ---
+flow = models.from_pretrained(snap + '/ckpts/ss_flow_img_dit_L_16l8_fp16').eval(); flow.convert_to_fp32(); flow.float(); flow.dtype = torch.float32
+g = torch.Generator().manual_seed(3)
+x = torch.randn(1, 8, 16, 16, 16, generator=g); t = torch.tensor([800.0])
+v = flow(x, t, tok[:1])
+save('flow_x', x); save('flow_t', t); save('flow_cond', tok[:1]); save('flow_out', v)
+print('flow: v %s, |v| %.3f' % (list(v.shape), v.norm().item())); sys.stdout.flush()
+if 'flow' in only:
+    os.makedirs(out + '/flow_onnx', exist_ok=True); export(flow, (x, t, tok[:1]), ['x', 't', 'cond'], ['v'], out + '/flow_onnx/flow.onnx')
+json.dump({'views': views, 'tok_shape': list(tok.shape)}, open(out + '/ref/info.json', 'w'), indent=1)
+print('done')

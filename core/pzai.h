@@ -148,10 +148,14 @@ int  pz_ai_splat_make(const char* backbone, const char* heads, int device, const
  *   cfg     guidance strength (TRELLIS: 7.5), steps the schedule's length (25)
  *   noise   NULL: from seed; else 8 * 16^3 floats (for reproducing a run)
  *   occ     out: 64^3 bytes, 1 = occupied; logits (may be NULL): 64^3 floats
+ *   fine, fine_ok (both NULL: stage 1 only): TRELLIS's stage 2 as well (needs
+ *           trellis_slat.mnn, the structured-latent flow, and trellis_sdec.mnn, the
+ *           mesh decoder): the signed distance at the 257^3 vertices of a 256^3 grid
+ *           over the same cube (cube units, x slowest), and where it is known
  * Returns 0, 1 when cancelled, -1 (pz_ai_error). */
 int  pz_ai_trellis_coarse(const char* dir, int device, const pz_image* views, const unsigned char* const* masks,
                           int n, const unsigned char* init, float t0, float cfg, int steps, unsigned seed,
-                          const float* noise, unsigned char* occ, float* logits,
+                          const float* noise, unsigned char* occ, float* logits, float* fine, unsigned char* fine_ok,
                           pz_ai_progress cb, void* user, char* info, int infolen);
 
 #ifdef __cplusplus

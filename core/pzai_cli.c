@@ -242,8 +242,37 @@ int main(int argc, char** argv) {
 
         fprintf(stderr, "%d views loaded in %.0f ms\n", nv, (now() - t0) * 1e3);
         t0 = now();
+        float* fine = NULL;
+        unsigned char* fok = NULL;
+
+        if (getenv("PZ_TRELLIS_FINE")) { /* stage 2 too: out.occ.fine.f32 and .fine_ok */
+            fine = (float*)malloc(sizeof(float) * 257 * 257 * 257);
+            fok = (unsigned char*)malloc(257 * 257 * 257);
+        }
+
         rc = pz_ai_trellis_coarse(a[0], device, ph, (const unsigned char* const*)mk, nv, init, t0arg, cfgarg, 25, 1, nz,
-                                  occ, lg, progress, NULL, info, sizeof(info));
+                                  occ, lg, fine, fok, progress, NULL, info, sizeof(info));
+
+        if (rc == 0 && fine) {
+            snprintf(path, sizeof(path), "%s.fine.f32", a[1]);
+            FILE* ff = fopen(path, "wb");
+
+            if (ff) {
+                fwrite(fine, sizeof(float), 257 * 257 * 257, ff);
+                fclose(ff);
+            }
+
+            snprintf(path, sizeof(path), "%s.fine_ok", a[1]);
+            ff = fopen(path, "wb");
+
+            if (ff) {
+                fwrite(fok, 1, 257 * 257 * 257, ff);
+                fclose(ff);
+            }
+        }
+
+        free(fine);
+        free(fok);
 
         if (rc != 0) {
             fprintf(stderr, "trellis: %s\n", pz_ai_error());
