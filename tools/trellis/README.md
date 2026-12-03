@@ -44,7 +44,7 @@ convolution after each subdivision reads the parents' rows through the
 children's neighbours' parents (the flow: `up` gathered by the table, the
 decoder: `nbr // 8`): an eighth of the rows. Models from these scripts need an
 MNNConvert and a libMNN from NeuroJSON/MNN pz-fast-weight-pack at 4df36468 or
-later (284fb6b3 for the timings below: the GEMMs' launch order 4ef57097, the
+later (42a50808 for the timings below: the GEMMs' launch order 4ef57097, the
 batch-of-one Conv3D fix 52150d19, KEEP_SESSION_INPUTS 284fb6b3, which pzai sets
 for TRELLIS so the batched flow uploads only the latent and the time a step), built with MNN_SUPPORT_TRANSFORMER_FUSE, and `--saveExternalData` for
 the flows and the decoder (the decoder now has a `.weight` file too):
@@ -78,7 +78,8 @@ On an RTX 4090, the same inputs (8 views, 8295 voxels), warm caches:
 (`bench_pt.py` timed PyTorch.) The flows are 2-3e-4 off TRELLIS's fp32 models
 (PyTorch fp16: 7e-4; PZ_AI_PRECISION=high keeps fp32), the decoder's signed
 distances 2.7e-3 (its fp16 linear layers; 1.4e-4 in fp32). The 8-photo test
-(AnySplat + TRELLIS completion) went 200 s -> 46 s with warm caches (the first
+(AnySplat + TRELLIS completion) went 200 s -> 34 s with warm caches (42a50808
+also cut AnySplat's 16 s backbone session creation to 6 s) (the first
 run after an MNN update also compiles the new kernels and retunes); the same
 voxels, the mesh 99% within 4.1e-4 of the fp32 one, at most 4e-3 (the box
 diagonal is 0.72; a TSDF cell 1.45e-3).
