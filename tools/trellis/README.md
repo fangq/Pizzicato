@@ -36,15 +36,17 @@ its output layer's 101 channels (pzai reads the channel count from the model).
 
 Stage 2's submanifold convolutions (the flow's and the decoder's) are
 SparseConv3D nodes (a custom ONNX op, `_SpConv` in the scripts): MNN's gather
-GEMM, the 27 neighbours' rows read straight into one tensor-core GEMM. The
-flow's transformer linear layers are SparseConv3D nodes without a table
+GEMM, the 27 neighbours' rows read straight into one tensor-core GEMM. Both
+flows' transformer linear layers are SparseConv3D nodes without a table
 (`_SpLin`): the same GEMM on row-major rows, without the conversions to and
 from NC4HW4 a 1x1 Convolution costs. The first
 convolution after each subdivision reads the parents' rows through the
 children's neighbours' parents (the flow: `up` gathered by the table, the
 decoder: `nbr // 8`): an eighth of the rows. Models from these scripts need an
 MNNConvert and a libMNN from NeuroJSON/MNN pz-fast-weight-pack at 4df36468 or
-later, built with MNN_SUPPORT_TRANSFORMER_FUSE, and `--saveExternalData` for
+later (284fb6b3 for the timings below: the GEMMs' launch order 4ef57097, the
+batch-of-one Conv3D fix 52150d19, KEEP_SESSION_INPUTS 284fb6b3, which pzai sets
+for TRELLIS so the batched flow uploads only the latent and the time a step), built with MNN_SUPPORT_TRANSFORMER_FUSE, and `--saveExternalData` for
 the flows and the decoder (the decoder now has a `.weight` file too):
 
 - SparseConv3D (d85e20b8; without a table c2649bae; its weights external,
@@ -68,15 +70,15 @@ On an RTX 4090, the same inputs (8 views, 8295 voxels), warm caches:
 
 | step | PyTorch fp32 | PyTorch fp16 + xformers (TRELLIS's own) | MNN OpenCL |
 |---|---|---|---|
-| stage-1 flow (48 passes) | 16.1 s | 2.1 s | 3.4 s |
+| stage-1 flow (48 passes) | 16.1 s | 2.1 s | 3.0 s |
 | stage-1 encoder + decoder | 0.02 s | 0.01 s | 0.2 s |
-| stage-2 flow (25 steps, views batched in MNN) | 20.9 s | 11.5 s (6.4 s batched) | 11.0 s |
+| stage-2 flow (25 steps, views batched in MNN) | 20.9 s | 11.5 s (6.4 s batched) | 8.2 s |
 | mesh decoder | 0.15 s | 0.06 s | 0.4 s (resize included) |
 
 (`bench_pt.py` timed PyTorch.) The flows are 2-3e-4 off TRELLIS's fp32 models
 (PyTorch fp16: 7e-4; PZ_AI_PRECISION=high keeps fp32), the decoder's signed
 distances 2.7e-3 (its fp16 linear layers; 1.4e-4 in fp32). The 8-photo test
-(AnySplat + TRELLIS completion) went 200 s -> 51 s with warm caches (the first
+(AnySplat + TRELLIS completion) went 200 s -> 46 s with warm caches (the first
 run after an MNN update also compiles the new kernels and retunes); the same
 voxels, the mesh 99% within 4.1e-4 of the fp32 one, at most 4e-3 (the box
 diagonal is 0.72; a TSDF cell 1.45e-3).

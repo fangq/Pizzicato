@@ -179,6 +179,8 @@ static std::string cache_file(const char* model, const char* backend) {
 /* MNN's Interpreter::GPU_TENSOR_CORES (NeuroJSON/MNN pz-fast-weight-pack): by value, so this
    builds against an MNN without it, which ignores the hint */
 static const int PZ_MNN_GPU_TENSOR_CORES = 19;
+/* Interpreter::KEEP_SESSION_INPUTS (the same): inputs not recycled after their last reader */
+static const int PZ_MNN_KEEP_SESSION_INPUTS = 20;
 
 /* build the session on one backend; false (and the interpreter untouched
  * for a retry) when this backend cannot run the model. tc: let MNN run the
@@ -252,6 +254,10 @@ static bool make_session(pz_ai* h, const char* model, int device, int tile, int 
 
     if (tc && device == PZ_AI_OPENCL) {
         h->net->setSessionHint((MNN::Interpreter::HintMode)PZ_MNN_GPU_TENSOR_CORES, 1);
+    }
+
+    if (tc) {   /* TRELLIS's flows: the tables and tokens set once for all steps */
+        h->net->setSessionHint((MNN::Interpreter::HintMode)PZ_MNN_KEEP_SESSION_INPUTS, 1);
     }
 
     h->sess = h->net->createSession(cfg);
@@ -3121,7 +3127,7 @@ static int tr_with(const std::string& path, int device, long mb, const char* wha
 
         pz_ai_close(h);
 
-        if (rc >= 0 || be == "cpu") {
+        if (rc >= 0 || be == "cpu" || getenv("PZ_TRELLIS_GPU_ONLY")) {   /* tests: no CPU retry */
             return rc;
         }
     }
@@ -3162,11 +3168,49 @@ static int tr_resize2(pz_ai* h, const std::vector<tr_in2>& ins) {
     return status == 0 ? 0 : fail("cannot allocate TRELLIS's buffers");
 }
 
-static int tr_run2(pz_ai* h, const std::vector<tr_in2>& ins, const char* oname, float* out, size_t n) {
+/* whether a run left the inputs as they were set (an MNN without KEEP_SESSION_INPUTS
+   reuses their memory after their last reader): every 997th value compared */
+static bool tr_inputs_kept(pz_ai* h, const std::vector<tr_in2>& ins) {
+    for (const tr_in2& i : ins) {
+        MNN::Tensor* t = h->net->getSessionInput(h->sess, i.name);
+        MNN::Tensor host(t, MNN::Tensor::CAFFE);
+        t->copyToHostTensor(&host);
+        size_t cnt = 1;
+
+        for (int d : i.shape) {
+            cnt *= d;
+        }
+
+        for (size_t e = 0; e < cnt; e += 997) {
+            if (memcmp(host.host<char>() + 4 * e, (const char*)i.data + 4 * e, 4) != 0) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+/* only: the inputs to upload (nullptr-terminated names), the others left as the last run
+   left them; nullptr: all */
+static int tr_run2(pz_ai* h, const std::vector<tr_in2>& ins, const char* oname, float* out, size_t n,
+                   const char* const* only = nullptr) {
     const bool verbose = getenv("PZ_AI_VERBOSE_RUN") != nullptr;
     double t0 = splat_now();
 
     for (const tr_in2& i : ins) {
+        if (only) {
+            bool want = false;
+
+            for (const char* const* o = only; *o; o++) {
+                want = want || strcmp(*o, i.name) == 0;
+            }
+
+            if (!want) {
+                continue;
+            }
+        }
+
         MNN::Tensor* t = h->net->getSessionInput(h->sess, i.name);
         size_t cnt = 1;
 
@@ -3622,11 +3666,23 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
                     return -1;
                 }
 
+                /* the tables and the tokens once, then the latent and the time a step,
+                   when the run keeps its inputs (KEEP_SESSION_INPUTS; checked after the first
+                   step, the latent excepted: PZ_TRELLIS_UPLOAD_ALL uploads everything always) */
+                static const char* const step_in[] = {"x", "t", nullptr};
+                bool all = getenv("PZ_TRELLIS_UPLOAD_ALL") != nullptr;
                 for (int k = 0; k < steps; k++) {
                     tt = (float)(1000.0 * ts2[k]);
 
-                    if (tr_run2(h, in, "v", vb.data(), vb.size()) != 0) {
+                    if (tr_run2(h, in, "v", vb.data(), vb.size(), k == 0 || all ? nullptr : step_in) != 0) {
                         return -1;
+                    }
+
+                    if (k == 0 && !all) {
+                        all = !tr_inputs_kept(h, std::vector<tr_in2>(in.begin() + 1, in.end()));
+                        if (getenv("PZ_AI_VERBOSE_RUN")) {
+                            fprintf(stderr, "[trellis]   inputs %s\n", all ? "recycled by the run: all uploaded a step" : "kept");
+                        }
                     }
 
                     const bool guided = ts2[k] >= 0.5 && ts2[k] <= 1.0 && cfg2 != 0;

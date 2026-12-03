@@ -4,6 +4,7 @@
                 -> tok [1,1374,1024]: DINOv2 ViT-L/14-reg x_prenorm, layer-normed (no affine),
                    ImageNet normalisation inside the graph
   flow.onnx     x [1,8,16,16,16], t [1] (1000 * flow time), cond [1,1374,1024] -> v [1,8,16,16,16]
+                (its linear layers SparseConv3D nodes without a table: row-major on MNN)
   enc.onnx      occ [1,1,64,64,64] (0/1) -> z [1,8,16,16,16] (posterior mean)
   dec.onnx      z [1,8,16,16,16] -> logits [1,1,64,64,64]
 Reference data (raw float32, C order) in <out>/ref/: dino_in/out (view 0), flow_x/t/cond/out,
@@ -43,6 +44,27 @@ def _pow_gelu(m):
                 setattr(mod, name, _PowGelu())
     return m
 
+class _SpLin(torch.autograd.Function):
+    # x @ w[0] + b, w [1, Ci, Co]: a SparseConv3D node without a table (MNN's tensor-core GEMM
+    # on row-major rows: no conversions to and from NC4HW4 around a 1x1 Convolution)
+    @staticmethod
+    def forward(ctx, x, w, b):
+        return x @ w[0] + b
+    @staticmethod
+    def symbolic(g, x, w, b):
+        # the output's type, so shapes after it stay known (a size from it is a constant)
+        y = g.op("pz::SparseConv3D", x, w, b)
+        xs, ws = x.type().sizes(), w.type().sizes()
+        if xs is not None and ws is not None:
+            y.setType(x.type().with_sizes(list(xs[:-1]) + [ws[-1]]))
+        return y
+def _rowmajor_linears(m):
+    # the flow's linear layers (channels multiples of 32: the tensor-core kernel's tiles)
+    for lin in m.modules():
+        if isinstance(lin, nn.Linear) and lin.in_features % 32 == 0 and lin.out_features % 32 == 0 and lin.bias is not None:
+            lin.forward = (lambda l: lambda x: _SpLin.apply(x, l.weight.t()[None], l.bias))(lin)
+    return m
+
 run, out = sys.argv[1], sys.argv[2]
 os.makedirs(out + '/ref', exist_ok=True)
 snap = glob.glob('/drives/hoyi1/users/fangq/tmp/trellis/hf/hub/models--microsoft--TRELLIS-image-large/snapshots/*')[0]
@@ -51,7 +73,8 @@ dev = 'cpu'
 def save(name, a): np.ascontiguousarray(a.detach().float().cpu().numpy() if torch.is_tensor(a) else a, dtype=np.float32).tofile(out + '/ref/' + name + '.bin')
 def export(m, args, names, outs, path):
     t0 = time.time()
-    torch.onnx.export(m, args, path, input_names=names, output_names=outs, opset_version=17, do_constant_folding=True)
+    torch.onnx.export(m, args, path, input_names=names, output_names=outs, opset_version=17, do_constant_folding=True,
+                      custom_opsets={'pz': 1})
     print('exported %s in %.0f s' % (path, time.time() - t0)); sys.stdout.flush()
 
 only = os.environ.get('ONLY', 'dino,flow,enc,dec').split(',')
@@ -90,7 +113,7 @@ if 'dec' in only: export(dec, (z0,), ['z'], ['logits'], out + '/dec.onnx')
 
 # --- the flow transformer ---
 flow = models.from_pretrained(snap + '/ckpts/ss_flow_img_dit_L_16l8_fp16').eval(); flow.convert_to_fp32(); flow.float(); flow.dtype = torch.float32
-flow = _pow_gelu(flow)
+flow = _rowmajor_linears(_pow_gelu(flow))
 g = torch.Generator().manual_seed(3)
 x = torch.randn(1, 8, 16, 16, 16, generator=g); t = torch.tensor([800.0])
 v = flow(x, t, tok[:1])
