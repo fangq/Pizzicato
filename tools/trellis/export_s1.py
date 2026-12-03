@@ -26,6 +26,12 @@ def _fused_sdpa(q, k, v):
     o = torch.softmax(a, -1) @ v.permute(0, 2, 1, 3)
     return o.permute(0, 2, 1, 3).reshape(N, L, H * C).unflatten(-1, (H, C))
 _fa._naive_sdpa = _fused_sdpa
+from trellis.modules.attention.modules import MultiHeadRMSNorm as _MHRMS
+def _rms_forward(self, x):
+    # normalize(x) * gamma * scale as the RMS norm MNNConvert fuses (x * rsqrt(mean(x^2) + eps):
+    # one LayerNorm op, not eight), its weight gamma * scale / sqrt(D)
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-12) * (self.gamma * (self.scale / math.sqrt(x.shape[-1])))
+_MHRMS.forward = _rms_forward
 class _PowGelu(nn.Module):
     # tanh GELU as MNNConvert's FuseGeLu matches it (one GELU op, not nine)
     def forward(s, h):

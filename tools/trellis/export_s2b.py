@@ -69,22 +69,25 @@ class GFlow(nn.Module):
         for blk in list(m.input_blocks) + list(m.out_blocks):
             for cv in (blk.conv1, blk.conv2):
                 s.W.append(nn.Parameter(wk(cv), requires_grad=False)); s.B.append(nn.Parameter(cv.conv.bias.detach().clone(), requires_grad=False))
-    def conv(s, i, h, nbr):   # h [R, C] or [B, R, C]: the rows the next-to-last axis
-        hz = torch.cat([h, torch.zeros_like(h[..., :1, :])], -2)
+    @staticmethod
+    def flat(nbr):   # nbr [27, R] -> (each row's 27 neighbours in a row [R * 27], the same * 27 + k)
+        nt = nbr.t()
+        return nt.reshape(-1), (nt * 27 + torch.arange(27, dtype=nt.dtype, device=nt.device)).reshape(-1)
+    def conv(s, i, h, tb, zero_first=False):   # h [R, C] or [B, R, C]: the rows the next-to-last axis;
+        nf, nk = tb                               # tb = flat(nbr), whose absent index is R (or 0: zero_first)
+        c = h[..., :1, :]
+        # the absent neighbour's zero row (c - c: no traced constant)
+        hz = torch.cat([c - c, h], -2) if zero_first else torch.cat([h, c - c], -2)
         ci, co = s.W[i].shape[1], s.W[i].shape[2]
+        lead = hz.shape[:-2]
         if ci > co:
-            # narrowing: the product first, then 27 gathers of co-wide rows (Gather(x) W = Gather(x W));
-            # batched, gathering the 2048-wide rows 27 times ran the 4090 out of memory
-            hw = hz @ s.W[i].permute(1, 0, 2).reshape(ci, 27 * co)
-            out = s.B[i] + hw[..., :co][..., nbr[0], :]
-            for k in range(1, 27):
-                out = out + hw[..., k * co:(k + 1) * co][..., nbr[k], :]
-            return out
-        out = s.B[i] + hz[..., nbr[0], :] @ s.W[i][0]
-        for k in range(1, 27):
-            out = out + hz[..., nbr[k], :] @ s.W[i][k]
-        return out
-    def res(s, blk, ci, x, emb, nbr, down=None, cnt=None, up=None):
+            # narrowing: the product first (Gather(x) W = Gather(x W)), then one gather of the 27
+            # co-wide pieces, row r's k-th at nbr[k][r] * 27 + k, and their sum
+            hw = (hz @ s.W[i].permute(1, 0, 2).reshape(ci, 27 * co)).reshape(*lead, -1, co)
+            return s.B[i] + hw[..., nk, :].reshape(*lead, -1, 27, co).sum(-2)
+        # im2col: one gather of the 27 neighbours into [R, 27 * ci], one GEMM
+        return s.B[i] + hz[..., nf, :].reshape(*lead, -1, 27 * ci) @ s.W[i].reshape(27 * ci, co)
+    def res(s, blk, ci, x, emb, nbr, down=None, cnt=None, up=None, tbu=None):
         scale, shift = torch.chunk(blk.emb_layers(emb), 2, dim=1)
         if down is not None:
             xz = torch.cat([x, torch.zeros(1, x.shape[1], dtype=x.dtype, device=x.device)], 0)
@@ -92,18 +95,25 @@ class GFlow(nn.Module):
             for j in range(1, 8):
                 acc = acc + xz[down[j]]
             x = acc / cnt
+        skip = lambda v: v if isinstance(blk.skip_connection, nn.Identity) else \
+            F.linear(v, blk.skip_connection.weight, blk.skip_connection.bias)
         if up is not None:
-            x = x[..., up, :]
-        h = F.silu(blk.norm1(x))
-        h = s.conv(ci, h, nbr)
+            # TRELLIS upsamples first (x[up]); the norm, the SiLU, conv1's product and the skip are
+            # row-wise, so they run on the parents, and conv1's gather (tbu: each child's neighbours'
+            # parents, 0 = absent) does the upsampling too: a quarter of the rows in the big GEMM
+            h = s.conv(ci, F.silu(blk.norm1(x)), tbu, zero_first=True)
+            sk = skip(x)[..., up, :]
+        else:
+            h = s.conv(ci, F.silu(blk.norm1(x)), nbr)
+            sk = skip(x)
         h = blk.norm2(h) * (1 + scale) + shift
         h = F.silu(h)
         h = s.conv(ci + 1, h, nbr)
-        sk = x if isinstance(blk.skip_connection, nn.Identity) else F.linear(x, blk.skip_connection.weight, blk.skip_connection.bias)
         return h + sk
     @staticmethod
-    def rms(norm, x):  # [1, L, H, D]
-        return F.normalize(x, dim=-1) * norm.gamma * norm.scale
+    def rms(norm, x):  # [B, L, H, D]: normalize(x) * gamma * scale, as the RMS norm MNNConvert fuses
+        # (x * rsqrt(mean(x^2) + eps): one LayerNorm op, not eight), its weight gamma * scale / sqrt(D)
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-12) * (norm.gamma * (norm.scale / math.sqrt(x.shape[-1])))
     def attn(s, q, k, v, kmask=None):   # [1, L, H, D] -> [1, L, H*D]
         # softmax(q k^T * scale + mask) v in the form MNNConvert --transformerFuse turns into one
         # Attention op (MNN's flash attention on OpenCL); the cross attention gets a zero mask, as
@@ -144,16 +154,20 @@ class GFlow(nn.Module):
         if m.share_mod: emb = m.adaLN_modulation(emb)
         ib, ob = list(m.input_blocks), list(m.out_blocks)
         assert len(ib) == 2 and len(ob) == 2 and ib[1].downsample and ob[0].upsample
-        h = s.res(ib[0], 0, h, emb, nbr64); sk0 = h
-        h = s.res(ib[1], 2, h, emb, nbr32, down=down, cnt=cnt); sk1 = h
+        t64, t32 = s.flat(nbr64), s.flat(nbr32)   # once per table, shared by its convolutions
+        h = s.res(ib[0], 0, h, emb, t64); sk0 = h
+        h = s.res(ib[1], 2, h, emb, t32, down=down, cnt=cnt); sk1 = h
         # one row of the batch a view: broadcast, without a shape from the input
         # (c - c, not c * 0: MNN OpenCL's BinaryOp of a [B,1,1] with a 0-d constant gives NaN)
         c = cond[:, :1, :]; z = c - c                                 # [B, 1, 1024] zeros
         h = (h + m.pos_embedder(pos32))[None] + z
         for b in m.blocks:
             h = s.block(b, h, emb, cond, kmask)
-        h = s.res(ob[0], 4, torch.cat([h, sk1[None] + z], -1), emb, nbr64, up=up)
-        h = s.res(ob[1], 6, torch.cat([h, sk0[None] + z[..., :sk0.shape[-1]]], -1), emb, nbr64)
+        up1 = torch.cat([up + 1, up[:1] * 0])   # a 64^3 row (Np = absent) -> its parent's row, 0 = absent
+        nfu = up1[t64[0]]
+        tbu = (nfu, (nfu.reshape(-1, 27) * 27 + torch.arange(27, dtype=nfu.dtype, device=nfu.device)).reshape(-1))
+        h = s.res(ob[0], 4, torch.cat([h, sk1[None] + z], -1), emb, t64, up=up, tbu=tbu)
+        h = s.res(ob[1], 6, torch.cat([h, sk0[None] + z[..., :sk0.shape[-1]]], -1), emb, t64)
         h = F.layer_norm(h, (m.out_layer.in_features,))
         return F.linear(h, m.out_layer.weight, m.out_layer.bias)
 
