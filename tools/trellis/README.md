@@ -19,7 +19,15 @@ Convert each with
     MNNConvert -f ONNX --modelFile X.onnx --MNNModel trellis_X.mnn --bizCode pz --useGeluApproximation 0
 
 `--useGeluApproximation 0` matters: by default MNN fuses DINOv2's exact (erf)
-GELU into its tanh approximation, 1% off at the output. (The VAE files must not
+GELU into its tanh approximation, 1% off at the output.
+
+Add `--fp16Lossless` (MNN a95a6fd6 or later) for every model but DINOv2: TRELLIS
+ships fp16 weights, which the export widens to float, so storing them in half
+float loses nothing (the same voxels and mesh) and halves the files, 5.5 to
+2.8 GB. Not `--fp16`: that also rounds the float constants (the stage-1 flow's
+position embedding), which moves the mesh by up to 0.5%. DINOv2's weights are
+true float32 and stay as they are. With 1d23530e the half weights load as fast
+as float ones. (The VAE files must not
 have `_dec` in their names: pzai's loader takes those for SAM's decoders.)
 
 The two flow transformers (`trellis_flow.mnn`, `trellis_slatb.mnn`) also take

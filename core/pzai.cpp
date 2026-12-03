@@ -2809,7 +2809,8 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
 
                 if (e == 0) {
                     /* stage 2 too, when its models are there */
-                    bool two = access((std::string(trellis) + "/trellis_slat.mnn").c_str(), R_OK) == 0 &&
+                    bool two = (access((std::string(trellis) + "/trellis_slat.mnn").c_str(), R_OK) == 0 ||
+                                access((std::string(trellis) + "/trellis_slatb.mnn").c_str(), R_OK) == 0) &&
                                access((std::string(trellis) + "/trellis_sdec.mnn").c_str(), R_OK) == 0 && !getenv("PZ_TRELLIS_COARSE");
 
                     if (two) {
