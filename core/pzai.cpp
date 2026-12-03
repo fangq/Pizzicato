@@ -2377,6 +2377,25 @@ static long gpu_free_mb(void) {
     const char* g = getenv("PZ_AI_GPU");
     const char* c = g ? strchr(g, ':') : nullptr;
     unsigned idx = g && *g ? (unsigned)atoi(c ? c + 1 : g) : 0;
+    /* NVML numbers every GPU, OpenCL only those CUDA_VISIBLE_DEVICES leaves:
+       the idx-th entry of a list of indices (not of UUIDs) is NVML's */
+    const char* vis = getenv("CUDA_VISIBLE_DEVICES");
+
+    if (vis && *vis >= '0' && *vis <= '9') {
+        const char* q = vis;
+
+        for (unsigned k = 0; k < idx && q; k++) {
+            q = strchr(q, ',');
+            q = q ? q + 1 : nullptr;
+        }
+
+        if (!q || *q < '0' || *q > '9') {
+            return -1;
+        }
+
+        idx = (unsigned)atoi(q);
+    }
+
     void* h = nullptr;
     unsigned long long m[3] = {0, 0, 0}; /* total, free, used */
 
@@ -2985,6 +3004,10 @@ static int tr_prep(const pz_image* im, const unsigned char* mask, float* out) {
 
     if (cs < 8) {
         return fail("a view's object is too small");
+    }
+
+    if (getenv("PZ_AI_VERBOSE")) {
+        fprintf(stderr, "[trellis] view %d x %d: the object's square %d px to %d\n", W, H, cs, TR_S);
     }
 
     /* the premultiplied crop, transparent (black) outside the photo */
