@@ -76,6 +76,19 @@ class _SpConv(torch.autograd.Function):
     def symbolic(g, x, nbr, w, b):
         return g.op("pz::SparseConv3D", x, nbr, w, b)
 
+class _SpLin(torch.autograd.Function):
+    """x @ w[0] + b with w [1, Ci, Co]: exported as a SparseConv3D node without a table (MNN's
+    tensor-core GEMM on row-major rows: no conversions to and from NC4HW4 around it)"""
+    @staticmethod
+    def forward(ctx, x, w, b):
+        return x @ w[0] + b
+    @staticmethod
+    def symbolic(g, x, w, b):
+        return g.op("pz::SparseConv3D", x, w, b)
+
+def lin(x, layer):   # the transformer's linear layers, row-major
+    return _SpLin.apply(x, layer.weight.t()[None], layer.bias)
+
 class GFlow(nn.Module):
     def __init__(s, m):
         super().__init__(); s.m = m
@@ -132,21 +145,21 @@ class GFlow(nn.Module):
         sh1, sc1, g1, sh2, sc2, g2 = b.adaLN_modulation(mod).chunk(6, dim=1)
         H = b.self_attn.num_heads
         h = b.norm1(x) * (1 + sc1[:, None]) + sh1[:, None]
-        qkv = F.linear(h, b.self_attn.to_qkv.weight, b.self_attn.to_qkv.bias)
+        qkv = lin(h, b.self_attn.to_qkv)
         qkv = qkv.unflatten(-1, (3, H, -1))
         q, k, v = qkv.unbind(2)
         if b.self_attn.qk_rms_norm: q, k = s.rms(b.self_attn.q_rms_norm, q), s.rms(b.self_attn.k_rms_norm, k)
-        h = F.linear(s.attn(q, k, v, kmask), b.self_attn.to_out.weight, b.self_attn.to_out.bias)
+        h = lin(s.attn(q, k, v, kmask), b.self_attn.to_out)
         x = x + h * g1[:, None]
         h = b.norm2(x)
         ca = b.cross_attn
-        q = F.linear(h, ca.to_q.weight, ca.to_q.bias).unflatten(-1, (H, -1))
-        kv = F.linear(ctx, ca.to_kv.weight, ca.to_kv.bias).unflatten(-1, (2, H, -1)); k, v = kv.unbind(2)
+        q = lin(h, ca.to_q).unflatten(-1, (H, -1))
+        kv = lin(ctx, ca.to_kv).unflatten(-1, (2, H, -1)); k, v = kv.unbind(2)
         if ca.qk_rms_norm: q, k = s.rms(ca.q_rms_norm, q), s.rms(ca.k_rms_norm, k)
-        x = x + F.linear(s.attn(q, k, v), ca.to_out.weight, ca.to_out.bias)
+        x = x + lin(s.attn(q, k, v), ca.to_out)
         h = b.norm3(x) * (1 + sc2[:, None]) + sh2[:, None]
         fc1, fc2 = b.mlp.mlp[0], b.mlp.mlp[2]
-        h = F.linear(s.gelu(F.linear(h, fc1.weight, fc1.bias)), fc2.weight, fc2.bias)
+        h = lin(s.gelu(lin(h, fc1)), fc2)
         return x + h * g2[:, None]
     def forward(s, x, nbr64, down, cnt, up, nbr32, pos32, kmask, t, cond):
         m = s.m
