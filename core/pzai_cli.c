@@ -14,11 +14,12 @@
  *        the photo at full size, or fitted in size x size; also out.depth.png)
  *   pzai_cli [-d ...] [-t size] --restore-faces yunet.mnn gfpgan.mnn photo out.jpg
  *       (GFPGAN on each face; the photo at full size or fitted in size x size)
- *   pzai_cli [-d ...] [-t res] [-s smooth] [-v vol.bnii] [--complete trellis_dir] --splat backbone.mnn heads.mnn out.ply out.(jmsh|bmsh) photo...
+ *   pzai_cli [-d ...] [-t res] [-s smooth] [-v vol.bnii] [--complete trellis_dir [--trellis-surface]] --splat backbone.mnn heads.mnn out.ply out.(jmsh|bmsh) photo...
  *       (AnySplat: 3-D Gaussians and a coloured mesh from 2..32 photos; res:
  *        the mesh grid, 0 = around the subject; smooth: 0 none, 10 light (the
  *        default), 30 strong; vol: the distance volume as JNIfTI; "-" skips an output;
- *        --complete: the hidden sides of the object on the table from TRELLIS)
+ *        --complete: the hidden sides of the object on the table from TRELLIS;
+ *        --trellis-surface with it: TRELLIS's surface for all of the object)
  *   pzai_cli [-d ...] [--t0 t] [--cfg s] [--noise noise.f32] --trellis model_dir out.occ init.occ|- photo mask ...
  *       (TRELLIS stage 1: the coarse 64^3 occupancy of the object in the photos,
  *        each cut out by its mask; init: a 64^3 occupancy (bytes) to refine from
@@ -57,6 +58,7 @@ static int progress(void* user, int done, int total) {
 int main(int argc, char** argv) {
     int device = PZ_AI_OPENCL, smooth = 10, tile = 0, overlap = 32, quality = 95, raw = 0, clip = 0, i;
     const char* a[64], *vol = NULL, *noisef = NULL, *trellisdir = NULL;
+    int trsurf = 0;
     float t0arg = 0.5f, cfgarg = 7.5f;
     int na = 0;
 
@@ -100,6 +102,8 @@ int main(int argc, char** argv) {
             cfgarg = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--complete") && i + 1 < argc) {
             trellisdir = argv[++i];
+        } else if (!strcmp(argv[i], "--trellis-surface")) {
+            trsurf = 1;
         } else if (!strcmp(argv[i], "--noise") && i + 1 < argc) {
             noisef = argv[++i];
         } else if (na < 64) {
@@ -328,7 +332,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "%d photos loaded in %.0f ms\n", np, (now() - t0) * 1e3);
         t0 = now();
         rc = pz_ai_splat_make(a[0], a[1], device, ph, np, strcmp(a[2], "-") ? a[2] : NULL,
-                              strcmp(a[3], "-") ? a[3] : NULL, vol, tile, smooth, trellisdir, progress, NULL, info, sizeof(info));
+                              strcmp(a[3], "-") ? a[3] : NULL, vol, tile, smooth, trellisdir, trsurf, progress, NULL, info, sizeof(info));
 
         for (k = 0; k < np; k++) {
             pz_free(ph + k);

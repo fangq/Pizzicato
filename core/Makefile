@@ -32,7 +32,10 @@ pzlens.o: pzlens.c pzcore.h
 pzsplat.o: pzsplat.c pzsplat.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-libpzcore.a: pzcore.o pzmerge.o pzlens.o pzsplat.o
+pzsurfnet.o: pzsurfnet.c pzsplat.h b2m_surfnet_body.cl
+	$(CC) $(CFLAGS) -c $< -o $@
+
+libpzcore.a: pzcore.o pzmerge.o pzlens.o pzsplat.o pzsurfnet.o
 	ar rcs $@ $^
 
 pzai_mnn.o: pzai.cpp pzai.h pzcore.h pzsplat.h

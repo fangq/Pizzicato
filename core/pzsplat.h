@@ -103,6 +103,21 @@ int pz_splat_figure(const pz_mesh* m, pz_frame* fr, uint8_t* occ64, uint8_t* fig
 /* the object's silhouette in each view (V x S x S bytes, 0 or 255): its
  * vertices (fig) projected with the views' cameras, closed, filled, opened */
 void pz_splat_masks(int V, int S, const float* pose, const pz_mesh* m, const uint8_t* fig, uint8_t* masks);
+
+/* SurfaceNets (pzsurfnet.c, after gpu_brain2mesh) of the level iso of a scalar
+ * field (nx x ny x nz, x fastest; inside where field >= iso, the outside of the
+ * grid outside): vertices in the grid's index units, triangles facing out of the
+ * inside, rgb 0; iters Taubin-paired relaxation sweeps at rate factor (0.4),
+ * each vertex kept within maxdist (0.5) of its cell's centre. 0 or -1 */
+int pz_surfnet(const float* field, int nx, int ny, int nz, float iso, int iters, float factor, float maxdist,
+               pz_mesh* out);
+
+/* a mesh's colours from the views ([V, 3, S, S] RGB in 0..1, poses and depth
+ * maps as pz_splat_mesh's): each vertex from the views whose depth there (and
+ * in the 3 x 3 around: not on a depth edge) is within tol of it and that face
+ * it, weighted by cos^2 of the angle; the vertices no
+ * view sees from their neighbours' along the mesh. 0 or -1 */
+int pz_mesh_color_views(pz_mesh* m, int V, int S, const float* pose, const float* depth, const float* images, float tol);
 void pz_mesh_free(pz_mesh* m);
 
 /* clean a mesh in place: the connected pieces with fewer than min_part

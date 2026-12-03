@@ -190,8 +190,9 @@ int pz_ai_depth(pz_ai* h, const pz_image* img, int ow, int oh, pz_image* out) {
 
 int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
                      const char* ply, const char* mesh, const char* volume, int res, int smooth, const char* trellis,
-                     pz_ai_progress cb, void* user, char* info, int infolen) {
+                     int trellis_surface, pz_ai_progress cb, void* user, char* info, int infolen) {
     (void)trellis;
+    (void)trellis_surface;
     (void)backbone;
     (void)heads;
     (void)device;

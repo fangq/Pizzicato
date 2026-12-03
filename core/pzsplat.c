@@ -2279,3 +2279,170 @@ done:
     free(tmp);
     free(stack);
 }
+
+/* ---------------- a mesh coloured from the views ---------------- */
+
+int pz_mesh_color_views(pz_mesh* m, int V, int S, const float* pose, const float* depth, const float* images, float tol) {
+    const size_t P = (size_t)S * S;
+    float* w2c = (float*)malloc(sizeof(float) * 12 * (size_t)V), *kk = (float*)malloc(sizeof(float) * 4 * (size_t)V);
+    float* nrm = (float*)calloc(3 * (size_t)m->nv + 1, sizeof(float));
+    uint8_t* seen = (uint8_t*)calloc((size_t)m->nv + 1, 1), *fresh = (uint8_t*)calloc((size_t)m->nv + 1, 1);
+    int* acc = (int*)malloc(sizeof(int) * 4 * (size_t)m->nv + 1);
+    int i, rc = -1, round;
+
+    if (!w2c || !kk || !nrm || !seen || !fresh || !acc) {
+        goto done;
+    }
+
+    pz_splat_cameras(V, S, pose, w2c, kk);
+
+    /* vertex normals (area weighted) */
+    for (i = 0; i < m->nf; i++) {
+        const int32_t* f = m->f + 3 * i;
+        const float* a = m->v + 3 * f[0], *b = m->v + 3 * f[1], *c = m->v + 3 * f[2];
+        float u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, w[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+        float n[3] = {u[1]* w[2] - u[2]* w[1], u[2]* w[0] - u[0]* w[2], u[0]* w[1] - u[1]* w[0]};
+        int k, d;
+
+        for (k = 0; k < 3; k++) {
+            for (d = 0; d < 3; d++) {
+                nrm[3 * f[k] + d] += n[d];
+            }
+        }
+    }
+
+    #pragma omp parallel for schedule(dynamic, 1024)
+
+    for (i = 0; i < m->nv; i++) {
+        const float* q = m->v + 3 * i, *nm = nrm + 3 * i;
+        /* the first camera's frame: the mesh is its (x, z, -y) */
+        const float p[3] = {q[0], -q[2], q[1]}, n[3] = {nm[0], -nm[2], nm[1]};
+        const float nl = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        float c[3] = {0, 0, 0}, cw = 0;
+        int vv, d;
+
+        for (vv = 0; vv < V && nl > 0; vv++) {
+            const float* mm = w2c + 12 * vv, *k = kk + 4 * vv;
+            float cx = mm[0] * p[0] + mm[1] * p[1] + mm[2] * p[2] + mm[3];
+            float cy = mm[4] * p[0] + mm[5] * p[1] + mm[6] * p[2] + mm[7];
+            float cz = mm[8] * p[0] + mm[9] * p[1] + mm[10] * p[2] + mm[11];
+            /* the normal in the camera's frame against the ray to the vertex */
+            float nx = mm[0] * n[0] + mm[1] * n[1] + mm[2] * n[2], ny = mm[4] * n[0] + mm[5] * n[1] + mm[6] * n[2];
+            float nz = mm[8] * n[0] + mm[9] * n[1] + mm[10] * n[2];
+            float rl = sqrtf(cx * cx + cy * cy + cz * cz), cosang;
+            long u, w;
+
+            if (cz <= 1e-6f) {
+                continue;
+            }
+
+            cosang = -(nx * cx + ny * cy + nz * cz) / (nl * rl);
+
+            if (cosang < 0.2f) {   /* facing away, or grazing */
+                continue;
+            }
+
+            u = lrintf(k[0] * cx / cz + k[2]);
+            w = lrintf(k[1] * cy / cz + k[3]);
+
+            if (u < 0 || w < 0 || u >= S || w >= S) {
+                continue;
+            }
+
+            /* hidden, or the depth disagrees -- anywhere in the 3 x 3 around: a depth edge
+               (the object's outline) mixes it with what lies behind */
+            {
+                int du, dw, bad = 0;
+
+                for (dw = -1; dw <= 1 && !bad; dw++) {
+                    for (du = -1; du <= 1 && !bad; du++) {
+                        const long uu = u + du, ww = w + dw;
+
+                        bad = uu < 0 || ww < 0 || uu >= S || ww >= S ||
+                              fabsf(depth[(size_t)vv * P + (size_t)ww * S + uu] - cz) > tol;
+                    }
+                }
+
+                if (bad) {
+                    continue;
+                }
+            }
+
+            cosang *= cosang;   /* the squarer views count more */
+
+            for (d = 0; d < 3; d++) {
+                c[d] += cosang * images[(size_t)vv * 3 * P + d * P + (size_t)w * S + u];
+            }
+
+            cw += cosang;
+        }
+
+        if (cw > 0) {
+            for (d = 0; d < 3; d++) {
+                float cc = c[d] / cw;
+
+                m->rgb[3 * i + d] = (uint8_t)lrintf((cc < 0 ? 0 : cc > 1 ? 1 : cc) * 255);
+            }
+
+            seen[i] = 1;
+        }
+    }
+
+    /* the unseen from their seen neighbours, a ring a round */
+    for (round = 0; round < 1000; round++) {
+        int changed = 0;
+
+        memset(acc, 0, sizeof(int) * 4 * (size_t)m->nv);
+
+        for (i = 0; i < m->nf; i++) {
+            const int32_t* f = m->f + 3 * i;
+            int a, b;
+
+            for (a = 0; a < 3; a++) {
+                for (b = 0; b < 3; b++) {
+                    if (a != b && !seen[f[a]] && seen[f[b]] == 1) {
+                        int* t = acc + 4 * f[a];
+
+                        t[0] += m->rgb[3 * f[b]];
+                        t[1] += m->rgb[3 * f[b] + 1];
+                        t[2] += m->rgb[3 * f[b] + 2];
+                        t[3]++;
+                    }
+                }
+            }
+        }
+
+        for (i = 0; i < m->nv; i++) {
+            const int* t = acc + 4 * i;
+
+            if (!seen[i] && t[3]) {
+                m->rgb[3 * i] = (uint8_t)((t[0] + t[3] / 2) / t[3]);
+                m->rgb[3 * i + 1] = (uint8_t)((t[1] + t[3] / 2) / t[3]);
+                m->rgb[3 * i + 2] = (uint8_t)((t[2] + t[3] / 2) / t[3]);
+                fresh[i] = 1;
+                changed = 1;
+            }
+        }
+
+        for (i = 0; i < m->nv; i++) {
+            if (fresh[i]) {
+                seen[i] = 1;
+                fresh[i] = 0;
+            }
+        }
+
+        if (!changed) {
+            break;
+        }
+    }
+
+    rc = 0;
+done:
+    free(w2c);
+    free(kk);
+    free(nrm);
+    free(seen);
+    free(fresh);
+    free(acc);
+    return rc;
+}

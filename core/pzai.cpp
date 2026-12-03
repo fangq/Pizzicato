@@ -2584,9 +2584,207 @@ static double splat_now() {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+/* TRELLIS's own surface for the object (pz_ai_splat_make, trellis_surface): m's
+ * triangles in the object's cube above its base go; SurfaceNets of TRELLIS's
+ * 257^3 field (fine, fine_ok: pz_ai_trellis_coarse's, in fr's cube) takes their
+ * place, coloured from the views. 0 or -1 (m unchanged) */
+static int trellis_object_surface(pz_mesh* m, const pz_frame& fr, const float* fine, const unsigned char* fine_ok, int V,
+                                  int S, const float* pose, const float* depth, const float* images) {
+    const int R = 256, NV = R + 1;
+    const size_t N = (size_t)NV * NV * NV;
+    auto at = [&](int x, int y, int z) { return ((size_t)x * NV + y) * NV + z; };   /* TRELLIS: x slowest */
+    /* the vertices it does not know: outside where joined to the cube's border through
+       unknown ones, else inside (the object's core) */
+    std::vector<unsigned char> out(N, 0);
+    std::vector<size_t> q;
+    q.reserve(1 << 20);
+
+    for (int a = 0; a < NV; a++) {
+        for (int b = 0; b < NV; b++) {
+            const size_t c[6] = {at(0, a, b), at(R, a, b), at(a, 0, b), at(a, R, b), at(a, b, 0), at(a, b, R)};
+
+            for (size_t e : c) {
+                if (!out[e] && (!fine_ok[e] || fine[e] > 0)) {
+                    out[e] = 1;
+                    q.push_back(e);
+                }
+            }
+        }
+    }
+
+    for (size_t h = 0; h < q.size(); h++) {
+        const size_t e = q[h];
+        const int x = (int)(e / ((size_t)NV * NV)), y = (int)(e / NV % NV), z = (int)(e % NV);
+        const int d[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+
+        for (const auto& o : d) {
+            const int a = x + o[0], b = y + o[1], c = z + o[2];
+
+            if (a < 0 || b < 0 || c < 0 || a > R || b > R || c > R) {
+                continue;
+            }
+
+            const size_t g = at(a, b, c);
+
+            if (!out[g] && !fine_ok[g]) {
+                out[g] = 1;
+                q.push_back(g);
+            }
+        }
+    }
+
+    std::vector<size_t>().swap(q);
+    /* pz_surfnet's field: x fastest, inside high, the surface at 0.5, a cell of
+       distance (1/256 of the cube) from 0.5 to 0 or 1 */
+    std::vector<float> fld(N);
+    int zmin = NV;
+
+    for (int x = 0; x < NV; x++) {
+        for (int y = 0; y < NV; y++) {
+            for (int z = 0; z < NV; z++) {
+                const size_t e = at(x, y, z);
+                const float v = fine_ok[e] ? 0.5f - fine[e] * (R * 0.5f) : out[e] ? 0.0f : 1.0f;
+
+                fld[((size_t)z * NV + y) * NV + x] = v < 0 ? 0 : v > 1 ? 1 : v;
+
+                if (v >= 0.5f && z < zmin) {
+                    zmin = z;
+                }
+            }
+        }
+    }
+
+    std::vector<unsigned char>().swap(out);
+
+    if (zmin >= NV) {
+        return fail("TRELLIS's field has no inside");
+    }
+
+    /* the photos' small pieces out first, against the largest WITH the object: cut out
+       below, the table alone would let pieces through that the photos' mesh drops */
+    if (pz_mesh_clean(m, 0.02f, 0) != 0) {
+        return fail("out of memory");
+    }
+
+    pz_mesh o;
+
+    /* 80 Taubin sweeps: as smooth as TRELLIS's FlexiCubes (run1's sde0.7), each vertex
+       within half a cell (0.5 / 256 of the cube) of where the field puts it */
+    if (pz_surfnet(fld.data(), NV, NV, NV, 0.5f, 80, 0.4f, 0.5f, &o) != 0) {
+        return fail("out of memory");
+    }
+
+    std::vector<float>().swap(fld);
+
+    /* its vertices from the grid to the mesh: q = (g / R - 0.5) / scale, m = R^T (q + ctr) + c0 */
+    for (int i = 0; i < o.nv; i++) {
+        float g[3], mm[3];
+
+        for (int d = 0; d < 3; d++) {
+            g[d] = (o.v[3 * i + d] / R - 0.5f) / fr.scale + fr.ctr[d];
+        }
+
+        for (int d = 0; d < 3; d++) {
+            mm[d] = fr.R[d] * g[0] + fr.R[3 + d] * g[1] + fr.R[6 + d] * g[2] + fr.c0[d];
+        }
+
+        memcpy(o.v + 3 * i, mm, sizeof(mm));
+    }
+
+    o.cell = m->cell;
+
+    if (pz_mesh_color_views(&o, V, S, pose, depth, images, 4 * m->cell) != 0) {
+        pz_mesh_free(&o);
+        return fail("out of memory");
+    }
+
+    /* the photos' triangles of the object: centre in the cube, above the base (a cell
+       up, so the table under it stays) */
+    const float zcut = ((zmin + 1.0f) / R - 0.5f) / fr.scale;
+    std::vector<int> keep;
+    keep.reserve((size_t)m->nf);
+
+    for (int i = 0; i < m->nf; i++) {
+        float c[3] = {0, 0, 0}, qq[3];
+
+        for (int k = 0; k < 3; k++) {
+            for (int d = 0; d < 3; d++) {
+                c[d] += m->v[3 * m->f[3 * i + k] + d] / 3;
+            }
+        }
+
+        for (int d = 0; d < 3; d++) {
+            qq[d] = fr.R[3 * d] * (c[0] - fr.c0[0]) + fr.R[3 * d + 1] * (c[1] - fr.c0[1]) + fr.R[3 * d + 2] * (c[2] - fr.c0[2]) -
+                    fr.ctr[d];
+        }
+
+        const bool obj = fabsf(qq[0] * fr.scale) < 0.5f && fabsf(qq[1] * fr.scale) < 0.5f && fabsf(qq[2] * fr.scale) < 0.5f &&
+                         qq[2] > zcut;
+
+        if (!obj) {
+            keep.push_back(i);
+        }
+    }
+
+    /* the merged mesh: the photos' kept triangles (their vertices renumbered), then the object */
+    std::vector<int> remap((size_t)m->nv, -1);
+    int nv = 0;
+
+    for (int i : keep) {
+        for (int k = 0; k < 3; k++) {
+            int& r = remap[m->f[3 * i + k]];
+
+            if (r < 0) {
+                r = nv++;
+            }
+        }
+    }
+
+    pz_mesh u;
+    u.nv = nv + o.nv;
+    u.nf = (int)keep.size() + o.nf;
+    u.v = (float*)malloc(sizeof(float) * 3 * (size_t)u.nv + 1);
+    u.rgb = (uint8_t*)malloc(3 * (size_t)u.nv + 1);
+    u.f = (int32_t*)malloc(sizeof(int32_t) * 3 * (size_t)u.nf + 1);
+    u.cell = m->cell;
+
+    if (!u.v || !u.rgb || !u.f) {
+        pz_mesh_free(&u);
+        pz_mesh_free(&o);
+        return fail("out of memory");
+    }
+
+    for (int i = 0; i < m->nv; i++) {
+        if (remap[i] >= 0) {
+            memcpy(u.v + 3 * (size_t)remap[i], m->v + 3 * (size_t)i, sizeof(float) * 3);
+            memcpy(u.rgb + 3 * (size_t)remap[i], m->rgb + 3 * (size_t)i, 3);
+        }
+    }
+
+    memcpy(u.v + 3 * (size_t)nv, o.v, sizeof(float) * 3 * (size_t)o.nv);
+    memcpy(u.rgb + 3 * (size_t)nv, o.rgb, 3 * (size_t)o.nv);
+
+    for (size_t j = 0; j < keep.size(); j++) {
+        for (int k = 0; k < 3; k++) {
+            u.f[3 * j + k] = remap[m->f[3 * keep[j] + k]];
+        }
+    }
+
+    for (int i = 0; i < o.nf; i++) {
+        for (int k = 0; k < 3; k++) {
+            u.f[3 * (keep.size() + i) + k] = o.f[3 * i + k] + nv;
+        }
+    }
+
+    pz_mesh_free(&o);
+    pz_mesh_free(m);
+    *m = u;
+    return 0;
+}
+
 extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
                                 const char* ply, const char* mesh, const char* volume, int res, int smooth,
-                                const char* trellis, pz_ai_progress cb, void* user,
+                                const char* trellis, int trellis_surface, pz_ai_progress cb, void* user,
                                 char* info, int infolen) {
     const int S = 448;
     const size_t P = (size_t)S * S;
@@ -2837,7 +3035,13 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
                         fine_ok.resize((size_t)257 * 257 * 257);
                     }
 
-                    e = pz_ai_trellis_coarse(trellis, device, vw.data(), mp.data(), n, occ0.data(), 0.5f, 7.5f, 25, 1, nullptr,
+                    /* the coarse shape from AnySplat's noised to t0: 0.5 to fill in (close to the
+                       photos), 0.7 for TRELLIS's own surface (freer: its best in the Python
+                       comparison, run1's sde0.7); PZ_TRELLIS_T0 overrides */
+                    const char* et0 = getenv("PZ_TRELLIS_T0");
+                    const float t0 = et0 && atof(et0) > 0 && atof(et0) <= 1 ? (float)atof(et0) : trellis_surface ? 0.7f : 0.5f;
+
+                    e = pz_ai_trellis_coarse(trellis, device, vw.data(), mp.data(), n, occ0.data(), t0, 7.5f, 25, 1, nullptr,
                                              occ1.data(), nullptr, two ? fine.data() : nullptr, two ? fine_ok.data() : nullptr,
                                              nullptr, nullptr, tinfo, sizeof(tinfo));
                 }
@@ -2856,10 +3060,42 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
                     pr.fine_ok = fine_ok.empty() ? nullptr : fine_ok.data();
                     pr.fine_res = 256;
 
+                    if (getenv("PZ_TRELLIS_DUMP") && !fine.empty()) {   /* the fine field, for tools */
+                        FILE* df = fopen(getenv("PZ_TRELLIS_DUMP"), "wb");
+
+                        if (df) {
+                            fwrite(fine.data(), sizeof(float), fine.size(), df);
+                            fwrite(fine_ok.data(), 1, fine_ok.size(), df);
+                            fclose(df);
+                        }
+                    }
+
+                    if (getenv("PZ_AI_VERBOSE")) {   /* the object's frame (pzsplat.h), for tools */
+                        fprintf(stderr, "[splat] object frame R %g %g %g %g %g %g %g %g %g c0 %g %g %g ctr %g %g %g scale %g\n",
+                                fr.R[0], fr.R[1], fr.R[2], fr.R[3], fr.R[4], fr.R[5], fr.R[6], fr.R[7], fr.R[8], fr.c0[0],
+                                fr.c0[1], fr.c0[2], fr.ctr[0], fr.ctr[1], fr.ctr[2], fr.scale);
+                    }
+
                     if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, volume, &pr, &m2) == 0) {
                         pz_mesh_free(&m);
                         m = m2;
                         tr_note = std::string("TRELLIS ") + tinfo;
+
+                        /* TRELLIS's own surface for the object, in place of the photos' */
+                        if (trellis_surface && !fine.empty()) {
+                            const double t1 = splat_now();
+
+                            if (trellis_object_surface(&m, fr, fine.data(), fine_ok.data(), n, S, pose.data(), depth.data(),
+                                                       rgb.data()) == 0) {
+                                tr_note += "; TRELLIS's surface";
+
+                                if (getenv("PZ_AI_VERBOSE")) {
+                                    fprintf(stderr, "[splat] the object's surface from TRELLIS's field in %.1f s\n", splat_now() - t1);
+                                }
+                            } else {
+                                tr_note += "; TRELLIS's surface failed, the photos' kept";
+                            }
+                        }
                     } else {
                         tr_note = "TRELLIS: cannot build the mesh with its shape";
                     }

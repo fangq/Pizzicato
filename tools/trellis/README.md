@@ -21,6 +21,23 @@ Convert each with
 `--useGeluApproximation 0` matters: by default MNN fuses DINOv2's exact (erf)
 GELU into its tanh approximation, 1% off at the output.
 
+The mesh. By default the object's seen sides are the photos' (AnySplat's depth
+maps fused into a TSDF, marching tetrahedra) and TRELLIS fills only what they
+did not see. With `pzai_cli --trellis-surface` (the 3-D dialog's "Use
+TRELLIS's smoother surface") the whole object is TRELLIS's own surface instead:
+SurfaceNets (`core/pzsurfnet.c`, gpu_brain2mesh's grayscale extractor, its body
+`b2m_surfnet_body.cl` vendored unchanged) of the mesh decoder's 257^3 signed
+distance, 80 Taubin sweeps with each vertex kept within half a cell, coloured
+from the views (a depth test, depth edges skipped), in place of the photos'
+triangles in the object's cube above its base; the table stays the photos'.
+Stage 1 then starts at t0 = 0.7 (0.5 when filling in; `PZ_TRELLIS_T0`
+overrides): the best of the Python variants (run1's sde0.7). As smooth as
+TRELLIS's FlexiCubes on the 8-photo test (the angle between neighbouring
+triangles: median 3.3 against FlexiCubes' 3.5 degrees, 3.3% against 3.4% over
+30; the photos' surface 8.2 degrees, 14.3%), 1 s more. FlexiCubes' own vertex
+offsets (24 of the decoder's 101 channels) are not exported: the relaxation
+does their job.
+
 Add `--fp16Lossless` (MNN a95a6fd6 or later) for every model but DINOv2: TRELLIS
 ships fp16 weights, which the export widens to float, so storing them in half
 float loses nothing (the same voxels and mesh) and halves the files, 5.5 to

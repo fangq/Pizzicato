@@ -408,6 +408,7 @@ type
     procedure MergeDone(T: TObject);
     procedure Make3DClick(Sender: TObject);
     procedure Make3DDone(T: TObject);
+    procedure SplatTrellisToggled(Sender: TObject);
     procedure View3DClick(Sender: TObject);
     procedure Open3DAsync(Data: PtrInt);
     procedure UndoClick(Sender: TObject);
@@ -5123,7 +5124,7 @@ type
     Rotates: array of Integer;
     OutMesh, OutPly, OutVol: string;
     Smooth: Integer;
-    Complete: Boolean;
+    Complete, TrellisSurface: Boolean;
     RC, Step, Steps: Integer;
     Info, Err: string;
     procedure Execute; override;
@@ -5181,7 +5182,8 @@ begin
       @Img[0], n, PAnsiChar(Pointer(OutPly)), PAnsiChar(Pointer(OutMesh)),
       PAnsiChar(Pointer(OutVol)), 0, Smooth,
       PAnsiChar(Pointer(IfThen(Complete, PzAIModelDir, ''))),
-      @SplatProgress, Self, @Buf[0], SizeOf(Buf));
+      IfThen(Complete and TrellisSurface, 1, 0), @SplatProgress, Self,
+      @Buf[0], SizeOf(Buf));
     Info := StrPas(PAnsiChar(@Buf[0]));
     if RC <> 0 then
       Err := StrPas(pz_ai_error);
@@ -5227,14 +5229,14 @@ var
   F: TForm;
   Lbl: TLabel;
   R, RS: TRadioGroup;
-  Cb, CbV, CbT: TCheckBox;
+  Cb, CbV, CbT, CbS: TCheckBox;
   B1, B2: TButton;
   SD: TSaveDialog;
   T: TSplatThread;
   i: Integer;
   Names: TStringList;
   Base, Ext: string;
-  Ply, Vol, Fill: Boolean;
+  Ply, Vol, Fill, TrSurf: Boolean;
   Sm: Integer;
 begin
   if FSplatBusy then
@@ -5267,7 +5269,7 @@ begin
     try
       F.Caption := Format('3-D model from %d photos', [L.Count]);
       F.Width := 460;
-      F.Height := 388;
+      F.Height := 414;
       F.Position := poOwnerFormCenter;
       Lbl := TLabel.Create(F);
       Lbl.Parent := F;
@@ -5320,15 +5322,28 @@ begin
       else
         CbT.Hint := 'A few minutes more on a fast GPU, longer on a slower one';
       CbT.ShowHint := True;
+      { TRELLIS's own surface for the object instead of the photos' depth:
+        smoother, but its shape rather than what the photos measured }
+      CbS := TCheckBox.Create(F);
+      CbS.Parent := F;
+      CbS.SetBounds(34, 318, 416, 24);
+      CbS.Caption := 'Use TRELLIS''s smoother surface for the whole object';
+      CbS.Checked := False;
+      CbS.Enabled := False;
+      CbS.Hint := 'The object''s shape from TRELLIS, coloured from the photos; ' +
+        'without it, the photos'' depth makes the seen sides (more detail, more bumps)';
+      CbS.ShowHint := True;
+      CbT.OnChange := @SplatTrellisToggled;
+      CbT.Tag := PtrInt(CbS);
       B1 := TButton.Create(F);
       B1.Parent := F;
-      B1.SetBounds(270, 342, 84, 30);
+      B1.SetBounds(270, 368, 84, 30);
       B1.Caption := 'Save As…';
       B1.ModalResult := mrOk;
       B1.Default := True;
       B2 := TButton.Create(F);
       B2.Parent := F;
-      B2.SetBounds(364, 342, 84, 30);
+      B2.SetBounds(364, 368, 84, 30);
       B2.Caption := 'Cancel';
       B2.ModalResult := mrCancel;
       B2.Cancel := True;
@@ -5338,6 +5353,7 @@ begin
       Ply := Cb.Checked;
       Vol := CbV.Checked;
       Fill := CbT.Enabled and CbT.Checked;
+      TrSurf := Fill and CbS.Checked;
       Sm := IfThen(RS.ItemIndex = 0, 0, IfThen(RS.ItemIndex = 1, 10, 30));
     finally
       F.Free;
@@ -5379,6 +5395,7 @@ begin
     T.OutMesh := Base;
     T.Smooth := Sm;
     T.Complete := Fill;
+    T.TrellisSurface := TrSurf;
     if Ply then
       T.OutPly := ChangeFileExt(Base, '.ply');
     if Vol then
@@ -5398,6 +5415,17 @@ begin
     Names.Free;
     L.Free;
   end;
+end;
+
+{ the 3-D dialog: TRELLIS's surface only with TRELLIS (the box's Tag holds it) }
+procedure TMainForm.SplatTrellisToggled(Sender: TObject);
+var
+  S: TCheckBox;
+begin
+  S := TCheckBox(Pointer(TCheckBox(Sender).Tag));
+  S.Enabled := TCheckBox(Sender).Checked;
+  if not S.Enabled then
+    S.Checked := False;
 end;
 
 procedure TMainForm.Make3DDone(T: TObject);

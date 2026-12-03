@@ -37,8 +37,8 @@ function pz_ai_run_tiled(h: Ppz_ai; img, out_: Ppz_image;
   of TRELLIS's models, which then fill in the hidden sides (core/pzai.h) }
 function pz_ai_splat_make(backbone, heads: PAnsiChar; device: cint;
   photos: Ppz_image; n: cint; ply, mesh, volume: PAnsiChar; res, smooth: cint;
-  trellis: PAnsiChar; cb: Tpz_ai_progress; user: Pointer; info: PAnsiChar;
-  infolen: cint): cint; cdecl; external;
+  trellis: PAnsiChar; trellis_surface: cint; cb: Tpz_ai_progress;
+  user: Pointer; info: PAnsiChar; infolen: cint): cint; cdecl; external;
 
 const
   { the 3-D bundle's models, in PzAIModelDir }
