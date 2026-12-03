@@ -3,7 +3,8 @@
 every view: one latent, one time) run once, the transformer and output blocks per batch row.
 
 (from export_s2.py) TRELLIS stage 2's flow model (SLatFlowModel) in a gather form
-MNN can run: each submanifold 3x3x3 sparse convolution is sum_k Gather(x, nbr[k]) @ W_k, the 2x
+MNN can run: each submanifold 3x3x3 sparse convolution one SparseConv3D node (sum_k
+Gather(x, nbr[k]) @ W_k in MNN's tensor-core gather GEMM), the 2x
 mean pooling a sum of 8 Gathers over a count, the upsampling one Gather, self-attention dense
 over the (padded) tokens with a key mask. Index tables come in as inputs (pz builds them in C).
 
@@ -59,6 +60,22 @@ def tables(c64):
     kmask = np.zeros((1, 1, 1, Mp), np.float32); kmask[..., M:] = -1e9
     return dict(nbr64=nbr64, down=down, cnt=cnt, up=up, nbr32=nbr32, pos32=pos32, kmask=kmask), N, Np, M, Mp, c32
 
+class _SpConv(torch.autograd.Function):
+    """out[..., m, :] = b + sum_k x[..., nbr[k, m], :] @ w[k], a neighbour out of [0, Nin)
+    absent: exported as one SparseConv3D node (MNN's tensor-core gather GEMM)"""
+    @staticmethod
+    def forward(ctx, x, nbr, w, b):
+        nin = x.shape[-2]
+        idx = torch.where((nbr >= 0) & (nbr < nin), nbr, torch.full_like(nbr, nin)).long()
+        xz = torch.cat([x, torch.zeros_like(x[..., :1, :])], -2)
+        out = b + xz[..., idx[0], :] @ w[0]
+        for k in range(1, w.shape[0]):
+            out = out + xz[..., idx[k], :] @ w[k]
+        return out
+    @staticmethod
+    def symbolic(g, x, nbr, w, b):
+        return g.op("pz::SparseConv3D", x, nbr, w, b)
+
 class GFlow(nn.Module):
     def __init__(s, m):
         super().__init__(); s.m = m
@@ -69,25 +86,9 @@ class GFlow(nn.Module):
         for blk in list(m.input_blocks) + list(m.out_blocks):
             for cv in (blk.conv1, blk.conv2):
                 s.W.append(nn.Parameter(wk(cv), requires_grad=False)); s.B.append(nn.Parameter(cv.conv.bias.detach().clone(), requires_grad=False))
-    @staticmethod
-    def flat(nbr):   # nbr [27, R] -> (each row's 27 neighbours in a row [R * 27], the same * 27 + k)
-        nt = nbr.t()
-        return nt.reshape(-1), (nt * 27 + torch.arange(27, dtype=nt.dtype, device=nt.device)).reshape(-1)
-    def conv(s, i, h, tb, zero_first=False):   # h [R, C] or [B, R, C]: the rows the next-to-last axis;
-        nf, nk = tb                               # tb = flat(nbr), whose absent index is R (or 0: zero_first)
-        c = h[..., :1, :]
-        # the absent neighbour's zero row (c - c: no traced constant)
-        hz = torch.cat([c - c, h], -2) if zero_first else torch.cat([h, c - c], -2)
-        ci, co = s.W[i].shape[1], s.W[i].shape[2]
-        lead = hz.shape[:-2]
-        if ci > co:
-            # narrowing: the product first (Gather(x) W = Gather(x W)), then one gather of the 27
-            # co-wide pieces, row r's k-th at nbr[k][r] * 27 + k, and their sum
-            hw = (hz @ s.W[i].permute(1, 0, 2).reshape(ci, 27 * co)).reshape(*lead, -1, co)
-            return s.B[i] + hw[..., nk, :].reshape(*lead, -1, 27, co).sum(-2)
-        # im2col: one gather of the 27 neighbours into [R, 27 * ci], one GEMM
-        return s.B[i] + hz[..., nf, :].reshape(*lead, -1, 27 * ci) @ s.W[i].reshape(27 * ci, co)
-    def res(s, blk, ci, x, emb, nbr, down=None, cnt=None, up=None, tbu=None):
+    def conv(s, i, h, nbr):   # h [R, C] or [B, R, C]: the rows the next-to-last axis; nbr [27, R']
+        return _SpConv.apply(h, nbr, s.W[i], s.B[i])
+    def res(s, blk, ci, x, emb, nbr, down=None, cnt=None, up=None, nbu=None):
         scale, shift = torch.chunk(blk.emb_layers(emb), 2, dim=1)
         if down is not None:
             xz = torch.cat([x, torch.zeros(1, x.shape[1], dtype=x.dtype, device=x.device)], 0)
@@ -98,10 +99,10 @@ class GFlow(nn.Module):
         skip = lambda v: v if isinstance(blk.skip_connection, nn.Identity) else \
             F.linear(v, blk.skip_connection.weight, blk.skip_connection.bias)
         if up is not None:
-            # TRELLIS upsamples first (x[up]); the norm, the SiLU, conv1's product and the skip are
-            # row-wise, so they run on the parents, and conv1's gather (tbu: each child's neighbours'
-            # parents, 0 = absent) does the upsampling too: a quarter of the rows in the big GEMM
-            h = s.conv(ci, F.silu(blk.norm1(x)), tbu, zero_first=True)
+            # TRELLIS upsamples first (x[up]); the norm, the SiLU and the skip are row-wise, so they
+            # run on the parents, and conv1's gather (nbu: each child's neighbours' parents, Np =
+            # absent) does the upsampling too
+            h = s.conv(ci, F.silu(blk.norm1(x)), nbu)
             sk = skip(x)[..., up, :]
         else:
             h = s.conv(ci, F.silu(blk.norm1(x)), nbr)
@@ -154,20 +155,20 @@ class GFlow(nn.Module):
         if m.share_mod: emb = m.adaLN_modulation(emb)
         ib, ob = list(m.input_blocks), list(m.out_blocks)
         assert len(ib) == 2 and len(ob) == 2 and ib[1].downsample and ob[0].upsample
-        t64, t32 = s.flat(nbr64), s.flat(nbr32)   # once per table, shared by its convolutions
-        h = s.res(ib[0], 0, h, emb, t64); sk0 = h
-        h = s.res(ib[1], 2, h, emb, t32, down=down, cnt=cnt); sk1 = h
+        h = s.res(ib[0], 0, h, emb, nbr64); sk0 = h
+        h = s.res(ib[1], 2, h, emb, nbr32, down=down, cnt=cnt); sk1 = h
         # one row of the batch a view: broadcast, without a shape from the input
         # (c - c, not c * 0: MNN OpenCL's BinaryOp of a [B,1,1] with a 0-d constant gives NaN)
         c = cond[:, :1, :]; z = c - c                                 # [B, 1, 1024] zeros
         h = (h + m.pos_embedder(pos32))[None] + z
         for b in m.blocks:
             h = s.block(b, h, emb, cond, kmask)
-        up1 = torch.cat([up + 1, up[:1] * 0])   # a 64^3 row (Np = absent) -> its parent's row, 0 = absent
-        nfu = up1[t64[0]]
-        tbu = (nfu, (nfu.reshape(-1, 27) * 27 + torch.arange(27, dtype=nfu.dtype, device=nfu.device)).reshape(-1))
-        h = s.res(ob[0], 4, torch.cat([h, sk1[None] + z], -1), emb, t64, up=up, tbu=tbu)
-        h = s.res(ob[1], 6, torch.cat([h, sk0[None] + z[..., :sk0.shape[-1]]], -1), emb, t64)
+        # a 64^3 row (Np = absent) -> its parent's row; absent -> Np (>= Mp: absent too), from the
+        # shape (MNN OpenCL gets int arithmetic with a scalar constant wrong: up[:1] - up[:1] - 1 is 0)
+        up1 = torch.cat([up, torch._shape_as_tensor(up).to(device=up.device, dtype=up.dtype)])
+        nbu = up1[nbr64]
+        h = s.res(ob[0], 4, torch.cat([h, sk1[None] + z], -1), emb, nbr64, up=up, nbu=nbu)
+        h = s.res(ob[1], 6, torch.cat([h, sk0[None] + z[..., :sk0.shape[-1]]], -1), emb, nbr64)
         h = F.layer_norm(h, (m.out_layer.in_features,))
         return F.linear(h, m.out_layer.weight, m.out_layer.bias)
 
@@ -233,7 +234,7 @@ if os.environ.get('EXPORT', '1') == '1' and rel < 1e-3:
            'pos32': {0: 'Mp'}, 'kmask': {3: 'Mp'}, 'cond': {0: 'B'}, 'v': {0: 'B', 1: 'Np'}}
     t0 = time.time()
     torch.onnx.export(Wrap(gm).eval(), tuple(a2), md + '/slatb_onnx/slatb.onnx', input_names=names, output_names=['v'],
-                      dynamic_axes=dyn, opset_version=17, do_constant_folding=True)
+                      dynamic_axes=dyn, opset_version=17, do_constant_folding=True, custom_opsets={'pz': 1})
     print('(to %s)' % (md + '/slatb_onnx/slatb.onnx'))
     print('exported in %.0f s' % (time.time() - t0))
 print('done')

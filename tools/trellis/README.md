@@ -29,32 +29,57 @@ op, their tanh GELU as x * ((tanh((x + 0.044715 x^3) * 0.79788) + 1) * 0.5),
 which MNN fuses into one GELU, and their q / k norms (normalize(x) * gamma * s) as
 x * rsqrt(mean(x^2) + eps) * gamma * s / sqrt(D), which it fuses into one RMS
 LayerNorm (an MNNConvert before e2c338c7 folds the per-head gamma wrongly into it:
-2.6e-2 off). In stage 2 each submanifold convolution is one gather of the 27
-neighbours and one GEMM (im2col; a narrowing one: its product, then one gather
-of the 27 pieces and a sum), the index tables flattened once per resolution, and
-the first convolution after the upsampling runs its product on the parents (its
-gather takes each child's neighbours' parents): a quarter of the rows. This needs an MNNConvert from NeuroJSON/MNN pz-fast-weight-pack at e2c338c7
-or later and a libMNN at e87877d6 or later (1c54394b: faster, less memory), built with
-MNN_SUPPORT_TRANSFORMER_FUSE: the general Attention (cross attention, key masks:
-8f6538ee; flash attention on OpenCL 5c28b0bb), the 1x1 convolutions on NVIDIA's
-tensor cores (b22bd2d2), the Interpreter::GPU_TENSOR_CORES opt-in for both
-(e87877d6) and a converter fix (FuseFmhaV2 aborted on stage 1's self attention,
-b91f5fec).
+2.6e-2 off). The mesh decoder takes `--transformerFuse` too: its swin attention
+is one Attention a block with the window mask ([1, 1, Np, Np], built once a
+shift) and no query chunks; it outputs only the 8 signed distances a voxel of
+its output layer's 101 channels (pzai reads the channel count from the model).
+
+Stage 2's submanifold convolutions (the flow's and the decoder's) are
+SparseConv3D nodes (a custom ONNX op, `_SpConv` in the scripts): MNN's gather
+GEMM, the 27 neighbours' rows read straight into one tensor-core GEMM. The first
+convolution after each subdivision reads the parents' rows through the
+children's neighbours' parents (the flow: `up` gathered by the table, the
+decoder: `nbr // 8`): an eighth of the rows. Models from these scripts need an
+MNNConvert and a libMNN from NeuroJSON/MNN pz-fast-weight-pack at 7b81d320 or
+later, built with MNN_SUPPORT_TRANSFORMER_FUSE:
+
+- SparseConv3D (d85e20b8);
+- the general Attention for every Attention without a KV cache, and its CPU
+  decomposition split by heads (22d3f9cb; the decoder's 12 heads of 8320 x 8320
+  scores crashed it);
+- Conv3D on OpenCL's own kernel instead of an im2col (7b81d320: the stage-1
+  encoder and decoder 7x faster);
+- before those: the general Attention and OpenCL's flash attention (8f6538ee,
+  5c28b0bb), the 1x1 convolutions on NVIDIA's tensor cores (b22bd2d2, 1c54394b),
+  the Interpreter::GPU_TENSOR_CORES opt-in (e87877d6), converter fixes
+  (FuseFmhaV2 aborted on stage 1's self attention, b91f5fec; the RMS gamma,
+  e2c338c7).
 
 pzai opts the flow transformers and the mesh decoder into the tensor cores
 (fp16 operands, fp32 sums, as TRELLIS runs them itself); every other model stays
-fp32 on NVIDIA (AnySplat's object came out half its size in fp16). A run on an
-RTX 4090: stage 1's flow 589 -> 69 ms, stage 2's batched flow (2 views and the
-unconditional row) 736 -> 105 ms, 3-5e-4 off TRELLIS's fp32 model
-(PZ_AI_PRECISION=high keeps fp32). The 8-photo test (AnySplat + TRELLIS
-completion) went 200 s -> 58 s with warm caches (the first run after an MNN
-update also compiles the new kernels and retunes); the same voxels, the mesh
-moved by a median 1e-7, 99% within 4.3e-4, at most 4e-3 (the box diagonal is
-0.72; a TSDF cell 1.45e-3).
+fp32 on NVIDIA (AnySplat's object came out half its size in fp16).
 
-Stage 2's sparse 3-D networks are exported in a gather form: each submanifold
-3x3x3 convolution is sum_k Gather(x, nbr[k]) @ W_k with the neighbour tables
-built in C (core/pzai.cpp), the pooling and the subdivision Gathers too, the
+On an RTX 4090, the same inputs (8 views, 8295 voxels), warm caches:
+
+| step | PyTorch fp32 | PyTorch fp16 + xformers (TRELLIS's own) | MNN OpenCL |
+|---|---|---|---|
+| stage-1 flow (48 passes) | 16.1 s | 2.1 s | 3.4 s |
+| stage-1 encoder + decoder | 0.02 s | 0.01 s | 0.2 s |
+| stage-2 flow (25 steps, views batched in MNN) | 20.9 s | 11.5 s (6.4 s batched) | 12.6 s |
+| mesh decoder | 0.15 s | 0.06 s | 0.4 s (resize included) |
+
+(`bench_pt.py` timed PyTorch.) The flows are 2-3e-4 off TRELLIS's fp32 models
+(PyTorch fp16: 7e-4; PZ_AI_PRECISION=high keeps fp32), the decoder's signed
+distances 2.7e-3 (its fp16 linear layers; 1.4e-4 in fp32). The 8-photo test
+(AnySplat + TRELLIS completion) went 200 s -> 53 s with warm caches (the first
+run after an MNN update also compiles the new kernels and retunes); the same
+voxels, the mesh 99% within 4.1e-4 of the fp32 one, at most 4e-3 (the box
+diagonal is 0.72; a TSDF cell 1.45e-3).
+
+Stage 2's sparse 3-D networks are exported in a gather form: the neighbour
+tables built in C (core/pzai.cpp), each submanifold 3x3x3 convolution
+sum_k x[nbr[k]] @ W_k (one SparseConv3D; `export_s2.py`, the unbatched flow,
+still as Gathers and MatMuls), the pooling and the subdivision Gathers, the
 (shifted-)window attention dense with a mask. What the exports had to match:
 
 - spconv 2.3.6's SubMConv3d is wrong on voxels in exactly the x-major sorted
@@ -68,12 +93,14 @@ built in C (core/pzai.cpp), the pooling and the subdivision Gathers too, the
   multiple of 4, so the voxels are padded to a multiple of 8 (masked out of the
   attention, the group norms over the real rows by pre-scaled masks: MNN's
   OpenCL also divides by a scalar input as if by infinity).
-- the unbatched stage-2 flow (`export_s2.py`) and the decoder run the attention
-  over a fixed number of equal chunks of queries (4 in the flow, 32 in the
-  decoder: MNN's OpenCL batched MatMul failed on a 1 GB score tensor) whose size
-  follows the input, so the voxels are padded to a multiple of 32 (a loop over
-  a size would be unrolled at the export size). The fused flows store no score
-  tensor and need no chunks.
+- the unbatched stage-2 flow (`export_s2.py`) runs the attention over 4 equal
+  chunks of queries (MNN's OpenCL batched MatMul failed on a 1 GB score tensor)
+  whose size follows the input, so the voxels are padded to a multiple of 32 (a
+  loop over a size would be unrolled at the export size). The fused models
+  store no score tensor and need no chunks.
+- MNN's OpenCL gets integer arithmetic with a scalar constant wrong
+  (up[:1] - up[:1] - 1 came out 0): the flow's absent parent is the row count,
+  from the shape.
 - the batched stage-2 flow (`export_s2b.py`) makes its batch-wide zeros as
   c - c, not c * 0: MNN's OpenCL BinaryOp of a [B, 1, 1] tensor with a 0-d
   constant gives NaN. It also needs an MNN with the batch_gather bounds fix

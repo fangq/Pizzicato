@@ -5,7 +5,13 @@ layer: the FlexiCubes features of each 256^3 voxel) in a gather form for MNN.
            of each voxel, unshifted / shifted by 4: swin attention within a window), kmask
            [1, 1, 1, Np] (0 real, -1e9 padding), real [N] (int32: the real rows), nbr128 [27, 8N],
            nbr256 [27, 64N] (int32; 8N / 64N = absent)
-  output   f [64N, C] (C = 101: sdf 8, deform 24, weights 21, colour 48)
+  output   f [64Np, 8]: the 8 corner signed distances of each 256^3 voxel (of the output
+           layer's 101 channels -- sdf 8, deform 24, weights 21, colour 48 -- the only ones
+           Pizzicato uses)
+The submanifold convolutions are SparseConv3D nodes (MNN's gather GEMM: no 27 gathers);
+the first of each subdivision reads the parents' rows through the children's neighbours'
+parents (nbr // 8) instead of copying every parent to its 8 children. The swin attention
+is one fused Attention a block with the window mask built once a shift.
 Row i*8+j of a level is child j (x, y, z bits) of row i of the level below, as TRELLIS's
 SparseSubdivide. Checks against TRELLIS (spconv convolutions on shuffled rows: see export_s2.py),
 exports mnn/dec_onnx/sdec.onnx with dynamic N, Np."""
@@ -52,7 +58,22 @@ def wid(c, shift):
     s = (c + shift) // 8
     return ((s[:, 0] * 9 + s[:, 1]) * 9 + s[:, 2]).astype(np.float32)
 
-QK = 32   # the queries in QK equal chunks, their size following the input (Np: a multiple of 32)
+class _SpConv(torch.autograd.Function):
+    """out[..., m, :] = b + sum_k x[..., nbr[k, m], :] @ w[k], a neighbour out of [0, Nin)
+    absent: exported as one SparseConv3D node (MNN's tensor-core gather GEMM)"""
+    @staticmethod
+    def forward(ctx, x, nbr, w, b):
+        nin = x.shape[-2]
+        idx = torch.where((nbr >= 0) & (nbr < nin), nbr, torch.full_like(nbr, nin)).long()
+        xz = torch.cat([x, torch.zeros_like(x[..., :1, :])], -2)
+        out = b + xz[..., idx[0], :] @ w[0]
+        for k in range(1, w.shape[0]):
+            out = out + xz[..., idx[k], :] @ w[k]
+        return out
+    @staticmethod
+    def symbolic(g, x, nbr, w, b):
+        return g.op("pz::SparseConv3D", x, nbr, w, b)
+
 class GDec(nn.Module):
     def __init__(s, m):
         super().__init__(); s.m = m
@@ -69,11 +90,7 @@ class GDec(nn.Module):
             s.SW.append(nn.Parameter(sk.weight.detach().reshape(ci, co).t().contiguous(), requires_grad=False))
             s.SB.append(nn.Parameter(sk.bias.detach().clone(), requires_grad=False))
     def conv(s, i, h, nbr):
-        hz = torch.cat([h, torch.zeros(1, h.shape[1], dtype=h.dtype, device=h.device)], 0)
-        out = s.B[i] + hz[nbr[0]] @ s.W[i][0]
-        for k in range(1, 27):
-            out = out + hz[nbr[k]] @ s.W[i][k]
-        return out
+        return _SpConv.apply(h, nbr, s.W[i], s.B[i])
     @staticmethod
     def gn(norm, h):   # over all voxels, as SparseGroupNorm
         return F.group_norm(h.t()[None], norm.num_groups, norm.weight, norm.bias, norm.eps)[0].t()
@@ -82,52 +99,55 @@ class GDec(nn.Module):
         """the same over the real rows only; ms [R, 1]: 1 / (real rows x channels a group) on the
         real rows, 0 on the padding -- so every row count stays a multiple of 8 (MNN's OpenCL gets
         the last rows of others wrong) and no scalar is divided by (MNN's OpenCL gives 0 there);
-        the sums over rows as products with the mask"""
+        the sums over rows as reductions of the masked rows (a [1, R] x [R, C] product is
+        a slow GEMV in MNN)"""
         G = norm.num_groups; C = norm.num_channels; k = C // G
-        mt = ms.t()                                                     # [1, R]
-        mean = (mt @ h).reshape(G, k).sum(1)                            # [G]
+        mean = (h * ms).sum(0).reshape(G, k).sum(1)                     # [G]
         d = h - mean[:, None].expand(G, k).reshape(1, C)
-        var = (mt @ (d * d)).reshape(G, k).sum(1)
+        var = (d * d * ms).sum(0).reshape(G, k).sum(1)
         inv = torch.rsqrt(var + norm.eps)[:, None].expand(G, k).reshape(1, C)
         return d * inv * norm.weight + norm.bias
     @staticmethod
     def rms(norm, x):
         return F.normalize(x, dim=-1) * norm.gamma * norm.scale
-    def block(s, b, x, w, kmask):
+    @staticmethod
+    def gelu(h):   # tanh GELU as MNNConvert's FuseGeLu matches it (one GELU op, not nine)
+        return h * ((torch.tanh((h + torch.pow(h, 3.0) * 0.044715) * 0.7978845608028654) + 1.0) * 0.5)
+    def block(s, b, x, mask):
         H = b.attn.num_heads
         h = b.norm1(x)
         qkv = F.linear(h, b.attn.to_qkv.weight, b.attn.to_qkv.bias)
         qkv = qkv.reshape(qkv.shape[0], qkv.shape[1], 3, H, -1)
         q, k, v = qkv.unbind(2)
         if b.attn.qk_rms_norm: q, k = s.rms(b.attn.q_rms_norm, q), s.rms(b.attn.k_rms_norm, k)
-        q, k, v = q.permute(0, 2, 1, 3), k.permute(0, 2, 1, 3), v.permute(0, 2, 1, 3)
-        sc = 1 / math.sqrt(q.shape[-1]); kt = k.transpose(-2, -1); outs = []
-        Hh, D = q.shape[1], q.shape[3]
-        for qs, wq in zip(q.reshape(1, Hh, QK, -1, D).unbind(2), w.reshape(QK, -1).unbind(0)):
-            msk = torch.where(wq[:, None] == w[None, :], 0.0, -1e9)[None, None] + kmask
-            outs.append(torch.softmax(qs @ kt * sc + msk, -1) @ v)
-        o = torch.cat(outs, 2).permute(0, 2, 1, 3)
+        # softmax(q k^T * scale + mask) v in the form MNNConvert --transformerFuse turns into
+        # one Attention op (MNN's flash attention on OpenCL); mask [1, 1, Np, Np]: the windows
+        sc = 1 / math.sqrt(q.shape[-1])
+        a = q.permute(0, 2, 1, 3) @ k.permute(0, 2, 3, 1) * sc + mask
+        o = (torch.softmax(a, -1) @ v.permute(0, 2, 1, 3)).permute(0, 2, 1, 3)
         o = o.reshape(o.shape[0], o.shape[1], -1)
         x = x + F.linear(o, b.attn.to_out.weight, b.attn.to_out.bias)
         h = b.norm2(x)
         fc1, fc2 = b.mlp.mlp[0], b.mlp.mlp[2]
-        return x + F.linear(F.gelu(F.linear(h, fc1.weight, fc1.bias), approximate='tanh'), fc2.weight, fc2.bias)
+        return x + F.linear(s.gelu(F.linear(h, fc1.weight, fc1.bias)), fc2.weight, fc2.bias)
     def forward(s, slat, pos64, wid0, wid1, kmask, rm64, rm128, rm256, nbr128, nbr256):
         m = s.m
         h = F.linear(slat, m.input_layer.weight, m.input_layer.bias) + m.pos_embedder(pos64)
         h = h[None]
+        # the windows: a query sees the keys of its window (the padding: no one's)
+        masks = [torch.where(w[:, None] == w[None, :], 0.0, -1e9)[None, None] + kmask for w in (wid0, wid1)]
         for i, b in enumerate(m.blocks):
-            h = s.block(b, h, wid0 if i % 2 == 0 else wid1, kmask)
+            h = s.block(b, h, masks[i % 2])
         h = h[0]
         for j, (blk, nbr, mi, mo) in enumerate(zip(m.upsample, (nbr128, nbr256), (rm64, rm128), (rm128, rm256))):
+            # child i*8+j is a copy of parent i: its neighbours' rows are their parents'
             a = F.silu(s.gnm(blk.act_layers[0], h, mi))
-            a = a[:, None].expand(-1, 8, -1).reshape(-1, a.shape[1])
-            x = h[:, None].expand(-1, 8, -1).reshape(-1, h.shape[1])
-            a = s.conv(2 * j, a, nbr)
+            a = s.conv(2 * j, a, torch.div(nbr, 8, rounding_mode='floor'))
             a = F.silu(s.gnm(blk.out_layers[1], a, mo))
             a = s.conv(2 * j + 1, a, nbr)
-            h = a + F.linear(x, s.SW[j], s.SB[j])
-        return F.linear(h, m.out_layer.weight, m.out_layer.bias)
+            sk = F.linear(h, s.SW[j], s.SB[j])
+            h = a + sk[:, None].expand(-1, 8, -1).reshape(-1, sk.shape[1])
+        return F.linear(h, m.out_layer.weight[:8], m.out_layer.bias[:8])
 
 dec = models.from_pretrained(snap + '/ckpts/slat_dec_mesh_swin8_B_64l8m256c_fp16').eval()
 dec.convert_to_fp32(); dec.float(); dec.dtype = torch.float32; dec = dec.to(dev)
@@ -171,21 +191,20 @@ fr = dec.out_layer(h)
 assert np.array_equal(fr.coords[:, 1:].cpu().numpy(), c256), 'subdivision order differs'
 fr = fr.feats.float().cpu().numpy()
 gm = GDec(dec).to(dev).eval()
-args = [T(slat), T(pos64), T(w0), T(w1), T(kmask), T(rm64), T(rm128), T(rm256), T(n128).long(), T(n256).long()]
+args = [T(slat), T(pos64), T(w0), T(w1), T(kmask), T(rm64), T(rm128), T(rm256), T(n128), T(n256)]
 fg = gm(*args).cpu().numpy()[:64 * N]
-rel = np.linalg.norm(fg - fr) / np.linalg.norm(fr)
-print('gather form vs TRELLIS: rel err %.2e, max %.2e; per part sdf %.2e deform %.2e weights %.2e colour %.2e' % (
-    rel, np.abs(fg - fr).max(), *[np.linalg.norm(fg[:, a:b] - fr[:, a:b]) / np.linalg.norm(fr[:, a:b]) for a, b in ((0, 8), (8, 32), (32, 53), (53, 101))]))
-for k, a in [('slat', slat), ('pos64', pos64), ('wid0', w0), ('wid1', w1), ('kmask', kmask), ('rm64', rm64), ('rm128', rm128), ('rm256', rm256), ('nbr128', n128), ('nbr256', n256), ('f', fr)]:
+rel = np.linalg.norm(fg - fr[:, :8]) / np.linalg.norm(fr[:, :8])
+print('gather form vs TRELLIS (sdf): rel err %.2e, max %.2e' % (rel, np.abs(fg - fr[:, :8]).max()))
+for k, a in [('slat', slat), ('pos64', pos64), ('wid0', w0), ('wid1', w1), ('kmask', kmask), ('rm64', rm64), ('rm128', rm128), ('rm256', rm256), ('nbr128', n128), ('nbr256', n256), ('f', np.ascontiguousarray(fr[:, :8]))]:
     np.ascontiguousarray(a).tofile(R + 'd2_%s.bin' % k)
 open(R + 'd2_dims.txt', 'w').write('%d %d\n' % (N, Np))
 if os.environ.get('EXPORT', '1') == '1' and rel < 1e-3:
     gm = gm.cpu()
-    a2 = [a.cpu().int() if a.dtype == torch.long else a.cpu() for a in args]
+    a2 = [a.cpu() for a in args]
     class Wrap(nn.Module):
         def __init__(s, g): super().__init__(); s.g = g
-        def forward(s, slat, pos64, wid0, wid1, kmask, rm64, rm128, rm256, nbr128, nbr256):
-            return s.g(slat, pos64, wid0, wid1, kmask, rm64, rm128, rm256, nbr128.long(), nbr256.long())
+        def forward(s, *a):
+            return s.g(*a)
     os.makedirs(md + '/dec_onnx', exist_ok=True)
     names = ['slat', 'pos64', 'wid0', 'wid1', 'kmask', 'rm64', 'rm128', 'rm256', 'nbr128', 'nbr256']
     dyn = {'slat': {0: 'Np'}, 'pos64': {0: 'Np'}, 'wid0': {0: 'Np'}, 'wid1': {0: 'Np'}, 'kmask': {3: 'Np'}, 'rm64': {0: 'Np'},
@@ -193,6 +212,6 @@ if os.environ.get('EXPORT', '1') == '1' and rel < 1e-3:
            'nbr128': {1: 'Np8'}, 'nbr256': {1: 'Np64'}, 'f': {0: 'Np64'}}
     t0 = time.time()
     torch.onnx.export(Wrap(gm).eval(), tuple(a2), md + '/dec_onnx/sdec.onnx', input_names=names, output_names=['f'],
-                      dynamic_axes=dyn, opset_version=17, do_constant_folding=True)
+                      dynamic_axes=dyn, opset_version=17, do_constant_folding=True, custom_opsets={'pz': 1})
     print('exported in %.0f s' % (time.time() - t0))
 print('done')

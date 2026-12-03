@@ -3150,13 +3150,22 @@ static int tr_resize2(pz_ai* h, const std::vector<tr_in2>& ins) {
         h->net->resizeTensor(t, i.shape);
     }
 
+    double t0 = splat_now();
     h->net->resizeSession(h->sess);
     int status = 0;
     h->net->getSessionInfo(h->sess, MNN::Interpreter::RESIZE_STATUS, &status);
+
+    if (getenv("PZ_AI_VERBOSE_RUN")) {   /* stage 2's timings, step by step */
+        fprintf(stderr, "[trellis]   resize %.2f s\n", splat_now() - t0);
+    }
+
     return status == 0 ? 0 : fail("cannot allocate TRELLIS's buffers");
 }
 
 static int tr_run2(pz_ai* h, const std::vector<tr_in2>& ins, const char* oname, float* out, size_t n) {
+    const bool verbose = getenv("PZ_AI_VERBOSE_RUN") != nullptr;
+    double t0 = splat_now();
+
     for (const tr_in2& i : ins) {
         MNN::Tensor* t = h->net->getSessionInput(h->sess, i.name);
         size_t cnt = 1;
@@ -3176,6 +3185,8 @@ static int tr_run2(pz_ai* h, const std::vector<tr_in2>& ins, const char* oname, 
         }
     }
 
+    double t1 = splat_now();
+
     if (h->net->runSession(h->sess) != MNN::NO_ERROR) {
         return fail("MNN runSession failed");
     }
@@ -3191,9 +3202,19 @@ static int tr_run2(pz_ai* h, const std::vector<tr_in2>& ins, const char* oname, 
         return fail(std::string("not the TRELLIS model expected (output ") + oname + ")");
     }
 
+    if (verbose) {
+        t->wait(MNN::Tensor::MAP_TENSOR_READ, true);
+    }
+
+    double t2 = splat_now();
     MNN::Tensor host(t, MNN::Tensor::CAFFE);
     t->copyToHostTensor(&host);
     memcpy(out, host.host<float>(), n * sizeof(float));
+
+    if (verbose) {
+        fprintf(stderr, "[trellis]   upload %.3f s, run %.3f s, readback %.3f s\n", t1 - t0, t2 - t1, splat_now() - t2);
+    }
+
     return all_finite(out, n) ? 0 : fail("the TRELLIS model's output is not finite");
 }
 
@@ -3738,8 +3759,11 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
         tr_subdiv(c128, c256);
         tr_nbrs(c128, 8 * N, 8 * Np, 128, 8 * Np, nb128);
         tr_nbrs(c256, 64 * N, 64 * Np, 256, 64 * Np, nb256);
-        const int FC = 101;
-        std::vector<float> f(rc == 0 ? (size_t)64 * Np * FC : 0);
+        /* the decoder's channels a voxel: the first 8 its corners' signed distances (the
+           output layer's 101 -- deformations, weights, colours after them -- or only
+           those 8) */
+        int FC = 0;
+        std::vector<float> f;
         if (rc == 0) rc = tr_with(d + "trellis_sdec.mnn", device, 3500, "mesh decoder", [&](pz_ai * h) {
             std::vector<tr_in2> in = {
                 {"slat", {Np, 8}, slat.data(), false}, {"pos64", {Np, 3}, pos64.data(), false},
@@ -3754,6 +3778,14 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
                 return -1;
             }
 
+            MNN::Tensor* fo = h->net->getSessionOutput(h->sess, "f");
+            FC = fo && fo->dimensions() == 2 ? fo->length(1) : 0;
+
+            if (FC < 8) {
+                return fail("not the TRELLIS model expected (output f)");
+            }
+
+            f.assign((size_t)64 * N * FC, 0.f);
             return tr_run2(h, in, "f", f.data(), (size_t)64 * N * FC);
         }, be2);
 
