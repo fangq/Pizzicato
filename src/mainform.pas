@@ -268,6 +268,11 @@ type
     FDirtyFolders: TList;
     FMergeFolder: TPzFolder;  // where an HDR merge is writing
     FSplatBusy: Boolean;      // a 3-D model is being made
+    FSplatBar: TPaintBox;     // its progress, at the right of the top bar
+    FSplatPos: Integer;       // that progress, 0..1000
+    FSplatStage: string;      // what it is doing
+    FSplatPhotos: Integer;    // from how many photos
+    FSplatStart: Double;      // when it started (NowSeconds)
     FCurLevel: Integer;        // quality level currently displayed
     FLastRenderMs: Double;
     FOpenT0: Double;
@@ -408,6 +413,9 @@ type
     procedure MergeDone(T: TObject);
     procedure Make3DClick(Sender: TObject);
     procedure Make3DDone(T: TObject);
+    procedure ShowSplatProgress(Done, Total, NPhotos: Integer; const Stage: string);
+    procedure SplatBarPaint(Sender: TObject);
+    procedure ShowSplatStatus;
     procedure SplatTrellisToggled(Sender: TObject);
     procedure View3DClick(Sender: TObject);
     procedure Open3DAsync(Data: PtrInt);
@@ -5126,7 +5134,7 @@ type
     Smooth: Integer;
     Complete, TrellisSurface: Boolean;
     RC, Step, Steps: Integer;
-    Info, Err: string;
+    Info, Err, Stage: string;
     procedure Execute; override;
     procedure ShowStep;
     procedure Done;
@@ -5140,6 +5148,7 @@ begin
   T := TSplatThread(user);
   T.Step := done;
   T.Steps := total;
+  T.Stage := StrPas(pz_ai_stage);
   TThread.Synchronize(T, @T.ShowStep);
   Result := 0;
 end;
@@ -5197,19 +5206,7 @@ end;
 
 procedure TSplatThread.ShowStep;
 begin
-  if Step <= 0 then
-    MainFrm.Status.SimpleText :=
-      Format('Making a 3-D model from %d photos: loading …', [Paths.Count])
-  else if Step = 1 then
-    MainFrm.Status.SimpleText :=
-      Format('Making a 3-D model from %d photos: depth …', [Paths.Count])
-  else if Step < Steps then
-    MainFrm.Status.SimpleText :=
-      Format('Making a 3-D model from %d photos: photo %d of %d …',
-      [Paths.Count, Step - 1, Steps - 2])
-  else
-    MainFrm.Status.SimpleText :=
-      Format('Making a 3-D model from %d photos: the mesh …', [Paths.Count]);
+  MainFrm.ShowSplatProgress(Step, Steps, Paths.Count, Stage);
 end;
 
 procedure TSplatThread.Done;
@@ -5409,12 +5406,71 @@ begin
       FaceIdx.Kick;
     if CapIdx <> nil then
       CapIdx.Kick;
+    FSplatStart := NowSeconds;
+    ShowSplatProgress(0, 1000, L.Count, 'starting');
     T.Start;
-    Status.SimpleText := Format('Making a 3-D model from %d photos …', [L.Count]);
   finally
     Names.Free;
     L.Free;
   end;
+end;
+
+{ the 3-D job's progress: a bar at the right of the top bar (drawn here: a themed GTK2
+  bar is dark on the dark bar, and the status bar does not draw controls), and on the
+  status bar what it is doing }
+procedure TMainForm.ShowSplatProgress(Done, Total, NPhotos: Integer;
+  const Stage: string);
+begin
+  if FSplatBar = nil then
+  begin
+    FSplatBar := TPaintBox.Create(Self);
+    FSplatBar.Parent := PnlTop;
+    FSplatBar.SetBounds(PnlTop.ClientWidth - 268, 11, 260, 18);
+    FSplatBar.Anchors := [akTop, akRight];
+    FSplatBar.OnPaint := @SplatBarPaint;
+    FSplatBar.ShowHint := True;
+  end;
+  FSplatPos := EnsureRange(Round(1000.0 * Done / Max(1, Total)), 0, 1000);
+  FSplatStage := Stage;
+  FSplatPhotos := NPhotos;
+  FSplatBar.Hint := Stage;
+  FSplatBar.Visible := True;
+  FSplatBar.Invalidate;
+  ShowSplatStatus;
+end;
+
+{ the status line, its clock too (TmrStatus keeps that running through a long step) }
+procedure TMainForm.ShowSplatStatus;
+var
+  E: Integer;
+begin
+  E := Round(NowSeconds - FSplatStart);
+  Status.SimpleText := Format('Making a 3-D model from %d photos: %s  (%d%%, %d:%.2d)',
+    [FSplatPhotos, FSplatStage, FSplatPos div 10, E div 60, E mod 60]);
+end;
+
+procedure TMainForm.SplatBarPaint(Sender: TObject);
+var
+  C: TCanvas;
+  W, H, X: Integer;
+  S: string;
+begin
+  C := FSplatBar.Canvas;
+  W := FSplatBar.Width;
+  H := FSplatBar.Height;
+  X := W * FSplatPos div 1000;
+  C.Brush.Color := clPzCell;
+  C.FillRect(0, 0, W, H);
+  C.Brush.Color := clPzSel;
+  C.FillRect(0, 0, X, H);
+  C.Brush.Style := bsClear;
+  C.Pen.Color := clPzSub;
+  C.Rectangle(0, 0, W, H);
+  S := Format('3-D model  %d%%', [FSplatPos div 10]);
+  C.Font.Color := clWhite;
+  C.Font.Size := 9;
+  C.TextOut((W - C.TextWidth(S)) div 2, (H - C.TextHeight(S)) div 2, S);
+  C.Brush.Style := bsSolid;
 end;
 
 { the 3-D dialog: TRELLIS's surface only with TRELLIS (the box's Tag holds it) }
@@ -5435,6 +5491,8 @@ var
 begin
   S := TSplatThread(T);
   FSplatBusy := False;
+  if FSplatBar <> nil then
+    FSplatBar.Visible := False;
   PzGpuHold(False);
   if ClipIdx <> nil then
     ClipIdx.Kick;
@@ -5639,6 +5697,8 @@ var
   T0, T1: Double;
 begin
   T1 := NowSeconds;
+  if FSplatBusy and (FSplatBar <> nil) and FSplatBar.Visible then
+    ShowSplatStatus;
   S := '';
   if Lib.ScanBusy then
     S := 'Scanning folders… ';

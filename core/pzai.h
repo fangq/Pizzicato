@@ -30,6 +30,9 @@ typedef int (*pz_ai_progress)(void* user, int done, int total);
 int pz_ai_available(void);
 /* the last error of this thread, "" if none */
 const char* pz_ai_error(void);
+/* what the long job running on this thread is doing ("TRELLIS: the detail, step 3 of
+   10"): for its progress callback, valid until the next call into pzai */
+const char* pz_ai_stage(void);
 /* where MNN keeps its GPU auto-tuning caches (default ~/.cache/pizzicato/mnn) */
 void pz_ai_set_cache_dir(const char* dir);
 
@@ -126,7 +129,8 @@ int  pz_ai_caption(pz_ai* h, const pz_image* img, char* text, int max);
  * floating bits are dropped either way, pz_mesh_clean); volume (NULL:
  * none): the fused distance field as JNIfTI (.bnii / .jnii), its weights
  * in a second file, name_weight.bnii (pz_splat_mesh).
- * cb gets (done, n + 2). info (may be NULL) gets a one-line summary.
+ * cb gets (done, 1000): the whole job's progress, weighted by where the time goes,
+ * with pz_ai_stage() saying what it is doing. info (may be NULL) gets a one-line summary.
  * 0, 1 when cancelled, negative on error. */
 int  pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
                       const char* ply, const char* mesh, const char* volume, int res, int smooth,

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -42,7 +43,18 @@
 #include <vector>
 
 static thread_local std::string g_err;
+static thread_local std::string g_stage;   /* what a long job is doing, for its progress callback */
 static std::string g_cache_dir;
+
+static void set_stage(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void set_stage(const char* fmt, ...) {
+    char b[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    g_stage = b;
+}
 
 static int fail(const std::string& msg) {
     g_err = msg;
@@ -122,6 +134,10 @@ static void quiet_init(void) {
 
 extern "C" int pz_ai_available(void) {
     return 1;
+}
+
+extern "C" const char* pz_ai_stage(void) {
+    return g_stage.c_str();
 }
 
 extern "C" const char* pz_ai_error(void) {
@@ -2550,7 +2566,9 @@ static int splat_heads(const char* heads, int device, const std::vector<float>& 
                 memcpy(o.dst, ho.host<float>(), o.n * sizeof(float));
             }
 
-            if (cb && cb(user, 2 + v, n + 2)) {
+            set_stage("AnySplat: depth, photo %d of %d", v + 1, n);
+
+            if (cb && cb(user, v + 1, n)) {
                 pz_ai_close(h);
                 return 1;
             }
@@ -2782,6 +2800,32 @@ static int trellis_object_surface(pz_mesh* m, const pz_frame& fr, const float* f
     return 0;
 }
 
+/* one progress for the whole 3-D job: each part's own count mapped into its share
+   [a, b] of 0..1000 (the shares: roughly where the time goes on a GPU) */
+struct splat_prog {
+    pz_ai_progress cb;
+    void* user;
+    double a, b;
+};
+
+static int splat_prog_fwd(void* u, int done, int total) {
+    splat_prog* p = (splat_prog*)u;
+
+    if (!p->cb) {
+        return 0;
+    }
+
+    double f = total > 0 ? std::min(1.0, std::max(0.0, (double)done / total)) : 0.0;
+    return p->cb(p->user, (int)lround(1000 * (p->a + (p->b - p->a) * f)), 1000);
+}
+
+/* a part starts: [a, b] its share, the stage already set */
+static int splat_part(splat_prog& p, double a, double b) {
+    p.a = a;
+    p.b = b;
+    return splat_prog_fwd(&p, 0, 1);
+}
+
 extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int device, const pz_image* photos, int n,
                                 const char* ply, const char* mesh, const char* volume, int res, int smooth,
                                 const char* trellis, int trellis_surface, pz_ai_progress cb, void* user,
@@ -2845,6 +2889,10 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
     std::vector<float> pose, tok;
     std::string be;
     int rc = -1;
+    /* the shares: with TRELLIS, it takes most of the time */
+    const bool tr = trellis && *trellis && ((mesh && *mesh) || (volume && *volume));
+    const double sB = tr ? 0.14 : 0.65, sH = tr ? 0.18 : 0.85, sM = tr ? 0.205 : 0.97, sT = tr ? 0.985 : 0.97;
+    splat_prog pm = {cb, user, 0, 0};
 
     for (int pass = 0; pass < 2 && rc != 0; pass++) {
         /* (measured on a 12 GB TITAN V: 7.2 GB and 0.37 GB a photo; a GPU
@@ -2854,6 +2902,14 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
         if (pass == 0 && n <= gmax && device != PZ_AI_CPU) {
             /* other work may be letting the GPU go (Pizzicato's indexers close
                their models when asked): give it 15 s before the CPU */
+            if (!gpu_has_mb(7400 + 400L * n)) {
+                set_stage("AnySplat: waiting for the GPU");
+
+                if (splat_part(pm, 0, sB)) {
+                    return 1;
+                }
+            }
+
             for (int w = 0; w < 60 && !gpu_has_mb(7400 + 400L * n); w++) {
                 usleep(250000);
             }
@@ -2866,6 +2922,13 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
 
         if (pass == 1 && dev == PZ_AI_CPU && be == "cpu") {
             break;    /* the CPU already failed */
+        }
+
+        set_stage(dev == PZ_AI_CPU ? "AnySplat: the cameras and depth of %d photos (on the CPU)" :
+                  "AnySplat: the cameras and depth of %d photos", n);
+
+        if (splat_part(pm, 0, sB)) {
+            return 1;
         }
 
         double t0 = splat_now();
@@ -2890,7 +2953,9 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
         return -1;
     }
 
-    if (cb && cb(user, 1, n + 2)) {
+    set_stage("AnySplat: depth, photo 1 of %d", n);
+
+    if (splat_part(pm, sB, sH)) {
         return 1;
     }
 
@@ -2900,10 +2965,10 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
     std::string hbe;
     {
         int hdev = device != PZ_AI_CPU && gpu_has_mb(2800) ? device : PZ_AI_CPU;
-        int e = splat_heads(heads, hdev, rgb, tok, n, P, depth, conf, gs, cb, user, hbe);
+        int e = splat_heads(heads, hdev, rgb, tok, n, P, depth, conf, gs, splat_prog_fwd, &pm, hbe);
 
         if (e == 0 && hbe != "cpu" && !depth_sane(depth, conf)) {
-            e = splat_heads(heads, PZ_AI_CPU, rgb, tok, n, P, depth, conf, gs, cb, user, hbe);
+            e = splat_heads(heads, PZ_AI_CPU, rgb, tok, n, P, depth, conf, gs, splat_prog_fwd, &pm, hbe);
         }
 
         if (e != 0) {
@@ -2953,6 +3018,12 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
         pz_mesh m;
         size_t L = mesh ? strlen(mesh) : 0;
         int bin = L > 5 && !strcmp(mesh + L - 5, ".bmsh");
+
+        set_stage("the surface from the photos");
+
+        if (splat_part(pm, sH, sM)) {
+            return 1;
+        }
 
         if (pz_splat_mesh(n, S, pose.data(), depth.data(), conf.data(), rgb.data(), res, 0.3f, volume, NULL, &m) != 0) {
             return fail(volume && *volume ? "cannot build the mesh or write the volume" : "cannot build the mesh");
@@ -3041,9 +3112,21 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
                     const char* et0 = getenv("PZ_TRELLIS_T0");
                     const float t0 = et0 && atof(et0) > 0 && atof(et0) <= 1 ? (float)atof(et0) : trellis_surface ? 0.7f : 0.5f;
 
+                    set_stage("TRELLIS: starting");
+                    pm.a = sM;
+                    pm.b = sT;
                     e = pz_ai_trellis_coarse(trellis, device, vw.data(), mp.data(), n, occ0.data(), t0, 7.5f, 25, 1, nullptr,
                                              occ1.data(), nullptr, two ? fine.data() : nullptr, two ? fine_ok.data() : nullptr,
-                                             nullptr, nullptr, tinfo, sizeof(tinfo));
+                                             splat_prog_fwd, &pm, tinfo, sizeof(tinfo));
+
+                    if (e == 1) {   /* cancelled */
+                        for (pz_image& q : vw) {
+                            pz_free(&q);
+                        }
+
+                        pz_mesh_free(&m);
+                        return 1;
+                    }
                 }
 
                 for (pz_image& q : vw) {
@@ -3084,6 +3167,8 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
                         /* TRELLIS's own surface for the object, in place of the photos' */
                         if (trellis_surface && !fine.empty()) {
                             const double t1 = splat_now();
+                            set_stage("TRELLIS's surface for the object");
+                            splat_part(pm, sT, sT);
 
                             if (trellis_object_surface(&m, fr, fine.data(), fine_ok.data(), n, S, pose.data(), depth.data(),
                                                        rgb.data()) == 0) {
@@ -3114,6 +3199,13 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
             pz_mesh_free(&m);
         } else {
 
+        set_stage("cleaning and saving the mesh");
+
+        if (splat_part(pm, sT, 1.0)) {
+            pz_mesh_free(&m);
+            return 1;
+        }
+
         if (pz_mesh_clean(&m, 0.02f, smooth) != 0) {
             pz_mesh_free(&m);
             return fail("out of memory");
@@ -3130,9 +3222,8 @@ extern "C" int pz_ai_splat_make(const char* backbone, const char* heads, int dev
         }
     }
 
-    if (cb) {
-        cb(user, n + 2, n + 2);
-    }
+    set_stage("done");
+    splat_part(pm, 1.0, 1.0);
 
     if (info && infolen > 0) {
         std::string what;
@@ -3600,7 +3691,9 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
         }
     }
 
-    int nsteps = steps - k0, total = n + nsteps + 2 + (fine && fine_ok ? steps + 1 : 0), done = 0;
+    /* progress in units of about the same time on a GPU: a view 1, the encoder 3, a
+       coarse step 3, the decoder 1, a detail step 1, the detail's surface 2 */
+    int nsteps = steps - k0, total = n + 3 + 3 * nsteps + 1 + (fine && fine_ok ? steps + 2 : 0), done = 0;
 
     /* 1. the views and their DINOv2 tokens */
     std::vector<float> img(I), tok((size_t)n * T);
@@ -3623,6 +3716,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
         done = n;
     } else rc = tr_with(d + "trellis_dino.mnn", device, 2600, "DINOv2", [&](pz_ai * h) {
         for (int v = 0; v < n; v++) {
+            set_stage("TRELLIS: reading photo %d of %d", v + 1, n);
             if (tr_prep(views + v, masks[v], img.data()) != 0) {
                 return -1;
             }
@@ -3699,7 +3793,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
         }
     }
 
-    if (cb && cb(user, ++done, total)) {
+    if (cb && cb(user, done += 3, total)) {
         return 1;
     }
 
@@ -3709,6 +3803,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
         std::vector<float> v(TR_LAT), vc(TR_LAT), zero(T, 0.f);
 
         for (int k = k0; k < steps; k++) {
+            set_stage("TRELLIS: the coarse shape, step %d of %d", k - k0 + 1, nsteps);
             float tt = (float)(1000.0 * ts[k]);
             std::fill(vc.begin(), vc.end(), 0.f);
 
@@ -3749,7 +3844,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
                 }
             }
 
-            if (cb && cb(user, ++done, total)) {
+            if (cb && cb(user, done += 3, total)) {
                 return 1;
             }
         }
@@ -3762,6 +3857,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
     }
 
     /* 4. the occupancy */
+    set_stage("TRELLIS: the coarse shape's voxels");
     std::vector<float> lg(TR_OCC);
     rc = tr_with(d + "trellis_ssdec.mnn", device, 1500, "decoder", [&](pz_ai * h) {
         return tr_run(h, {{"z", {1, 8, 16, 16, 16}, x.data()}}, "logits", lg.data(), TR_OCC);
@@ -3769,6 +3865,10 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
 
     if (rc != 0) {
         return rc;
+    }
+
+    if (cb && cb(user, ++done, total)) {
+        return 1;
     }
 
     int nv = 0, nfine = 0;
@@ -3933,6 +4033,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
                 bool all = getenv("PZ_TRELLIS_UPLOAD_ALL") != nullptr;
                 for (int k = 0; k < steps; k++) {
                     tt = (float)(1000.0 * ts2[k]);
+                    set_stage("TRELLIS: the detail, step %d of %d", k + 1, steps);
 
                     if (tr_run2(h, in, "v", vb.data(), vb.size(), k == 0 || all ? nullptr : step_in) != 0) {
                         return -1;
@@ -3965,7 +4066,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
                         xs[j] -= dt * vc[j];
                     }
 
-                    if (cb && cb(user, done, total)) {
+                    if (cb && cb(user, ++done, total)) {
                         return 1;
                     }
                 }
@@ -3989,6 +4090,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
 
             for (int k = 0; k < steps; k++) {
                 tt = (float)(1000.0 * ts2[k]);
+                set_stage("TRELLIS: the detail, step %d of %d", k + 1, steps);
                 std::fill(vc.begin(), vc.end(), 0.f);
 
                 for (int i = 0; i < n; i++) {
@@ -4021,7 +4123,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
                     xs[j] -= dt * vc[j];
                 }
 
-                if (cb && cb(user, done, total)) {
+                if (cb && cb(user, ++done, total)) {
                     return 1;
                 }
             }
@@ -4080,6 +4182,7 @@ extern "C" int pz_ai_trellis_coarse(const char* dir, int device, const pz_image*
            those 8) */
         int FC = 0;
         std::vector<float> f;
+        set_stage("TRELLIS: the detail's surface");
         if (rc == 0) rc = tr_with(d + "trellis_sdec.mnn", device, 3500, "mesh decoder", [&](pz_ai * h) {
             std::vector<tr_in2> in = {
                 {"slat", {Np, 8}, slat.data(), false}, {"pos64", {Np, 3}, pos64.data(), false},

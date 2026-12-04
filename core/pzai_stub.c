@@ -16,6 +16,10 @@ const char* pz_ai_error(void) {
     return MSG;
 }
 
+const char* pz_ai_stage(void) {
+    return "";
+}
+
 void pz_ai_set_cache_dir(const char* dir) {
     (void)dir;
 }

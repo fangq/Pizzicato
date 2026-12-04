@@ -55,6 +55,18 @@ static int progress(void* user, int done, int total) {
     return 0;
 }
 
+/* the 3-D job: its progress in 0..1000 and what it is doing */
+static int splat_progress(void* user, int done, int total) {
+    (void)user;
+    fprintf(stderr, "\r  %3d%%  %-60.60s", total > 0 ? done * 100 / total : 0, pz_ai_stage());
+
+    if (done == total) {
+        fputc('\n', stderr);
+    }
+
+    return 0;
+}
+
 int main(int argc, char** argv) {
     int device = PZ_AI_OPENCL, smooth = 10, tile = 0, overlap = 32, quality = 95, raw = 0, clip = 0, i;
     const char* a[64], *vol = NULL, *noisef = NULL, *trellisdir = NULL;
@@ -332,7 +344,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "%d photos loaded in %.0f ms\n", np, (now() - t0) * 1e3);
         t0 = now();
         rc = pz_ai_splat_make(a[0], a[1], device, ph, np, strcmp(a[2], "-") ? a[2] : NULL,
-                              strcmp(a[3], "-") ? a[3] : NULL, vol, tile, smooth, trellisdir, trsurf, progress, NULL, info, sizeof(info));
+                              strcmp(a[3], "-") ? a[3] : NULL, vol, tile, smooth, trellisdir, trsurf, splat_progress, NULL, info, sizeof(info));
 
         for (k = 0; k < np; k++) {
             pz_free(ph + k);

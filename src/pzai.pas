@@ -22,6 +22,8 @@ type
 
 function pz_ai_available: cint; cdecl; external;
 function pz_ai_error: PAnsiChar; cdecl; external;
+{ what the long job on this thread is doing, for its progress callback }
+function pz_ai_stage: PAnsiChar; cdecl; external;
 procedure pz_ai_set_cache_dir(dir: PAnsiChar); cdecl; external;
 function pz_ai_open(model: PAnsiChar; device, tile, threads: cint; h: PPointer): cint;
   cdecl; external;
